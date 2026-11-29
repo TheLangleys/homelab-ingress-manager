@@ -6,8 +6,8 @@
 // start of their description), then adds what is missing and deletes what is
 // no longer wanted. Records without the tag are never modified. The only state
 // kept between passes is whether Unbound has yet to load this instance's host
-// override changes, and which names it would stop answering if it did (see
-// reconcileDNS).
+// override changes, and while it has, a snapshot of the records Unbound last
+// loaded (see reconcileDNS).
 package reconciler
 
 import (
@@ -209,7 +209,7 @@ func (r *Reconciler) desiredHostOverrides(containers []runningContainer) map[str
 //
 // OPNsense serves a wildcard override (host "*") as an Unbound redirect zone
 // for its whole domain, and Unbound refuses to load a configuration with any
-// other record at or under a redirect zone. So under a wildcard's domain the
+// other record under a redirect zone's domain. So under a wildcard's domain the
 // wildcard must be the only record:
 //
 //   - A wildcard is left out while a name this instance does not own sits at
@@ -259,14 +259,14 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 		if !r.owns(h.Description) {
 			unmanaged[strings.ToLower(h.FQDN())] = true
 			unmanagedRecords[recordKey(h.FQDN(), h.RR)] = true
-			if h.Hostname == "*" && isAddress(h.RR) {
+			if h.Hostname == "*" && isAddress(h.RR) && h.Enabled == "1" {
 				unmanagedWildcards = append(unmanagedWildcards, strings.ToLower(h.Domain))
 			}
 		}
 		for _, a := range h.Aliases {
 			unmanaged[strings.ToLower(a.FQDN())] = true
 			unmanagedRecords[recordKey(a.FQDN(), h.RR)] = true
-			if a.Hostname == "*" && isAddress(h.RR) {
+			if a.Hostname == "*" && isAddress(h.RR) && h.Enabled == "1" && a.Enabled == "1" {
 				unmanagedWildcards = append(unmanagedWildcards, strings.ToLower(a.Domain))
 			}
 		}
@@ -442,10 +442,11 @@ func (n *dnsNames) answers(k string) bool {
 	return false
 }
 
-// conflict returns the first served record, in sorted order, at or under the
-// domain of a redirect zone other than the zone's own wildcard rows, and that
-// zone's wildcard name. It returns two empty strings when Unbound would load
-// the served rows.
+// conflict returns the first served record, in sorted order, under the
+// domain of a redirect zone other than the zone's own wildcard rows. Unbound
+// accepts records at the domain itself, the top of the zone. It returns that
+// record and the zone's wildcard name, or two empty strings when Unbound
+// would load the served rows.
 func (n *dnsNames) conflict() (record, wildcard string) {
 	for _, z := range sortedKeys(n.zones()) {
 		domain, _ := splitRecordKey(z)
@@ -454,7 +455,7 @@ func (n *dnsNames) conflict() (record, wildcard string) {
 			if name == "*."+domain && isAddress(rr) {
 				continue
 			}
-			if within(name, domain) {
+			if name != domain && within(name, domain) {
 				return k, "*." + domain
 			}
 		}

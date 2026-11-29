@@ -19,7 +19,8 @@ Neither side calls the other. Both read the same container labels.
 ## Reconciling
 
 The reconciler keeps almost no state: only whether Unbound has host override
-changes it has not loaded yet (step 5). On each pass it:
+changes it has not loaded yet, and while it has, a snapshot of the records
+Unbound last loaded (step 5). On each pass it:
 
 1. Lists running containers on every Docker host. If any host fails, the pass
    stops here, so an unreachable host never causes its records to be deleted.
@@ -32,9 +33,10 @@ changes it has not loaded yet (step 5). On each pass it:
 5. If anything changed, it reconfigures Unbound and/or reloads the firewall.
    It does not reconfigure Unbound into records Unbound would refuse, or into
    records that stop answering a name a container wants and Unbound answers
-   now, for example after a failed write. It reports an error, Unbound keeps
-   its current configuration, and a later pass reconfigures it once the
-   change is complete. A restart forgets this; see
+   now, for example after a failed write. It reports an error and holds back
+   its reload, and a later pass reconfigures Unbound once the change is
+   complete. OPNsense can still load the held-back changes itself, and a
+   restart forgets them; see
    [DNS host overrides](configuration.md#dns-host-overrides).
 
 Records match on their key fields: name, record type and IP for DNS;

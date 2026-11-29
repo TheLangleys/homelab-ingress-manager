@@ -334,8 +334,9 @@ func servedNames(snap opnsensetest.Snapshot) []string {
 
 func isAddressRR(rr string) bool { return rr == "A" || rr == "AAAA" }
 
-// redirectConflict returns a record inside a redirect zone, which only an A
-// or AAAA row with host "*" makes, other than the zone's own wildcard rows.
+// redirectConflict returns a record under the domain of a redirect zone,
+// which only an A or AAAA row with host "*" makes, other than the zone's own
+// wildcard rows. Unbound accepts records at the domain itself.
 func redirectConflict(snap opnsensetest.Snapshot) (name, zone string) {
 	recs := servedRecords(snap)
 	for _, w := range recs {
@@ -347,7 +348,7 @@ func redirectConflict(snap opnsensetest.Snapshot) (name, zone string) {
 			if r.name == w.name && isAddressRR(r.rr) {
 				continue
 			}
-			if r.name == zone || strings.HasSuffix(r.name, "."+zone) {
+			if strings.HasSuffix(r.name, "."+zone) {
 				return r.name + " " + r.rr, zone
 			}
 		}
@@ -819,4 +820,51 @@ func TestNameWantedWhileReloadIsHeldKeepsItsAnswer(t *testing.T) {
 	equal(t, e.fqdns(), []string{"aaa.ws.home.arpa=192.168.1.10", "app.other.home.arpa=192.168.1.10", "t3.ws.home.arpa=192.168.1.10"})
 	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "aaa.ws.home.arpa", "app.other.home.arpa")
 	unboundLoads(t, e.srv)
+}
+
+func TestRecordAtWildcardDomainDoesNotHoldReloads(t *testing.T) {
+	for _, rr := range []string{"A", "TXT"} {
+		t.Run(rr, func(t *testing.T) {
+			e := setup(t, Config{})
+			// Unbound loads a record at the top of a redirect zone.
+			e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "*", Domain: "lab.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+			e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "lab", Domain: "home.arpa", RR: rr, Server: "192.168.1.99", Description: "manual"})
+			e.local.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+			e.reconcile(t)
+			if n := reloads(e.srv); n != 1 {
+				t.Fatalf("expected a reload, got %d", n)
+			}
+			lastReloadAnswers(t, e.srv, "app.other.home.arpa")
+			unboundLoads(t, e.srv)
+		})
+	}
+}
+
+func TestDisabledUnmanagedWildcardIsIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seed func(srv *opnsensetest.Server)
+	}{
+		{"host override", func(srv *opnsensetest.Server) {
+			srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "0", Hostname: "*", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+		}},
+		{"alias", func(srv *opnsensetest.Server) {
+			host := srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+			srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "0", Hostname: "*", Domain: "ws.home.arpa"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t, Config{})
+			e.local.set(ctr("ws", map[string]string{"caddy": "t3.ws.home.arpa"}))
+			e.reconcile(t)
+
+			// OPNsense does not serve a disabled wildcard, so t3 keeps its
+			// record and new names are still added and loaded.
+			tc.seed(e.srv)
+			e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa"}))
+			e.reconcile(t)
+			lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa")
+			unboundLoads(t, e.srv)
+		})
+	}
 }
