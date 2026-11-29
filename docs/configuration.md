@@ -113,7 +113,9 @@ domain (a record at the domain itself is accepted), so the wildcard must be the 
   address. They get their records back if the wildcard label goes.
 - The wildcard is left out, and removed if it already exists, while a host
   override or alias this instance does not own sits at or under its domain,
-  enabled or not. The reconciler logs a warning naming it. The container's
+  enabled or not, or while a host override this instance owns there has an
+  alias, because the reconciler cannot delete it without the alias. The
+  reconciler logs a warning naming it. The container's
   other names then get their own records again. An existing wildcard with an
   alias attached to it is not removed, because the alias would go with it;
   see records added by hand below.

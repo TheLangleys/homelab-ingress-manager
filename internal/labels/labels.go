@@ -34,8 +34,9 @@ const (
 
 // Hostnames returns the DNS names served by a container, taken from its
 // caddy-docker-proxy site labels (prefix, prefix_0, prefix_1, ...). IP
-// addresses, placeholders, snippets and single-label names are skipped because
-// they cannot become host overrides. A wildcard ("*.ws.example.internal") is
+// addresses, placeholders, snippets, single-label names and names over DNS's
+// length limits (see validDNSName) are skipped because they cannot become
+// host overrides. A wildcard ("*.ws.example.internal") is
 // kept when the domain under it has at least MinWildcardDomainLabels labels;
 // a shorter one is skipped. The result is sorted and unique.
 func Hostnames(labels map[string]string, prefix string) []string {

@@ -250,12 +250,18 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 
 	var errs []error
 	changed := false
-	// unmanaged holds the names of rows this instance does not own, and
-	// unmanagedRecords their names with record types.
+	// unmanaged holds the names a wildcard must not hide: rows and aliases
+	// this instance does not own, and owned rows with aliases.
+	// unmanagedRecords holds the names with record types of rows and aliases
+	// this instance does not own.
 	unmanaged := map[string]bool{}
 	unmanagedRecords := map[string]bool{}
 	var unmanagedWildcards []string
 	for _, h := range existing {
+		if r.owns(h.Description) && h.Hostname != "*" && len(h.Aliases) > 0 {
+			// It cannot be deleted, so a wildcard over it could never be added.
+			unmanaged[strings.ToLower(h.FQDN())] = true
+		}
 		if !r.owns(h.Description) {
 			unmanaged[strings.ToLower(h.FQDN())] = true
 			unmanagedRecords[recordKey(h.FQDN(), h.RR)] = true
@@ -412,52 +418,61 @@ func (n *dnsNames) remove(fqdn, rr string, served bool) {
 	}
 }
 
-// zones returns the domains of the redirect zones the served rows make, with
-// the record type each answers.
-func (n *dnsNames) zones() map[string]bool {
-	zones := map[string]bool{}
+// zones returns the domains of the redirect zones the served rows make, each
+// with the record types it answers.
+func (n *dnsNames) zones() map[string]map[string]bool {
+	zones := map[string]map[string]bool{}
 	for k := range n.served {
 		name, rr := splitRecordKey(k)
 		if domain, ok := strings.CutPrefix(name, "*."); ok && isAddress(rr) {
-			zones[domain+" "+rr] = true
+			if zones[domain] == nil {
+				zones[domain] = map[string]bool{}
+			}
+			zones[domain][rr] = true
 		}
 	}
 	return zones
 }
 
+// closestZone returns the domain of the most specific redirect zone at or
+// above name, which is the zone Unbound answers name from, or "".
+func closestZone(zones map[string]map[string]bool, name string) string {
+	best := ""
+	for domain := range zones {
+		if within(name, domain) && len(domain) > len(best) {
+			best = domain
+		}
+	}
+	return best
+}
+
 // answers reports whether Unbound would answer the record k: a served row
-// has its name and type, or a redirect zone of that type covers the name.
-// Redirect zones are A or AAAA only.
+// has its name and type, or the closest redirect zone over the name answers
+// that type. Redirect zones are A or AAAA only.
 func (n *dnsNames) answers(k string) bool {
 	if n.served[k] > 0 {
 		return true
 	}
 	name, rr := splitRecordKey(k)
-	for z := range n.zones() {
-		domain, zrr := splitRecordKey(z)
-		if zrr == rr && name != "*."+domain && within(name, domain) {
-			return true
-		}
-	}
-	return false
+	zones := n.zones()
+	return zones[closestZone(zones, name)][rr]
 }
 
-// conflict returns the first served record, in sorted order, under the
-// domain of a redirect zone other than the zone's own wildcard rows. Unbound
-// accepts records at the domain itself, the top of the zone. It returns that
-// record and the zone's wildcard name, or two empty strings when Unbound
-// would load the served rows.
+// conflict returns the first served record, in sorted order, that Unbound
+// would refuse, and the wildcard name of the zone it is in. Unbound refuses a
+// record under the domain of its closest redirect zone. It accepts one at the
+// domain itself, the top of the zone, and so a nested redirect zone too. An
+// A or AAAA row with host "*" is served at the top of its own zone. It
+// returns two empty strings when Unbound would load the served rows.
 func (n *dnsNames) conflict() (record, wildcard string) {
-	for _, z := range sortedKeys(n.zones()) {
-		domain, _ := splitRecordKey(z)
-		for _, k := range sortedKeys(n.served) {
-			name, rr := splitRecordKey(k)
-			if name == "*."+domain && isAddress(rr) {
-				continue
-			}
-			if name != domain && within(name, domain) {
-				return k, "*." + domain
-			}
+	zones := n.zones()
+	for _, k := range sortedKeys(n.served) {
+		name, rr := splitRecordKey(k)
+		if domain, ok := strings.CutPrefix(name, "*."); ok && isAddress(rr) {
+			name = domain
+		}
+		if domain := closestZone(zones, name); domain != "" && name != domain {
+			return k, "*." + domain
 		}
 	}
 	return "", ""

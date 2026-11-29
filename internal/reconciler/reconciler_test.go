@@ -334,23 +334,31 @@ func servedNames(snap opnsensetest.Snapshot) []string {
 
 func isAddressRR(rr string) bool { return rr == "A" || rr == "AAAA" }
 
-// redirectConflict returns a record under the domain of a redirect zone,
-// which only an A or AAAA row with host "*" makes, other than the zone's own
-// wildcard rows. Unbound accepts records at the domain itself.
+// redirectConflict returns a record Unbound would refuse: one under the
+// domain of its closest redirect zone, which only an A or AAAA row with host
+// "*" makes. A zone's own wildcard rows are served at its domain, and Unbound
+// accepts records there.
 func redirectConflict(snap opnsensetest.Snapshot) (name, zone string) {
 	recs := servedRecords(snap)
+	var zones []string
 	for _, w := range recs {
-		zone, ok := strings.CutPrefix(w.name, "*.")
-		if !ok || !isAddressRR(w.rr) {
-			continue
+		if z, ok := strings.CutPrefix(w.name, "*."); ok && isAddressRR(w.rr) {
+			zones = append(zones, z)
 		}
-		for _, r := range recs {
-			if r.name == w.name && isAddressRR(r.rr) {
-				continue
+	}
+	for _, r := range recs {
+		owner := r.name
+		if z, ok := strings.CutPrefix(r.name, "*."); ok && isAddressRR(r.rr) {
+			owner = z
+		}
+		closest := ""
+		for _, z := range zones {
+			if (owner == z || strings.HasSuffix(owner, "."+z)) && len(z) > len(closest) {
+				closest = z
 			}
-			if strings.HasSuffix(r.name, "."+zone) {
-				return r.name + " " + r.rr, zone
-			}
+		}
+		if closest != "" && owner != closest {
+			return r.name + " " + r.rr, closest
 		}
 	}
 	return "", ""
@@ -852,6 +860,10 @@ func TestDisabledUnmanagedWildcardIsIgnored(t *testing.T) {
 			host := srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
 			srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "0", Hostname: "*", Domain: "ws.home.arpa"})
 		}},
+		{"alias on a disabled host", func(srv *opnsensetest.Server) {
+			host := srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "0", Hostname: "nas", Domain: "home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+			srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "*", Domain: "ws.home.arpa"})
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := setup(t, Config{})
@@ -867,4 +879,38 @@ func TestDisabledUnmanagedWildcardIsIgnored(t *testing.T) {
 			unboundLoads(t, e.srv)
 		})
 	}
+}
+
+func TestNestedUnmanagedWildcardsDoNotHoldReloads(t *testing.T) {
+	e := setup(t, Config{})
+	// Each redirect zone's records sit at its own top, so Unbound loads them.
+	e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "*", Domain: "lab.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+	e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "*", Domain: "sub.lab.home.arpa", RR: "A", Server: "192.168.1.98", Description: "manual"})
+	e.local.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.reconcile(t)
+	if n := reloads(e.srv); n != 1 {
+		t.Fatalf("expected a reload, got %d", n)
+	}
+	lastReloadAnswers(t, e.srv, "app.other.home.arpa", "x.lab.home.arpa", "x.sub.lab.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestWildcardLeftOutOverOwnedRecordWithAlias(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa"}))
+	e.reconcile(t)
+	for _, h := range e.srv.HostOverrides() {
+		if h.Hostname == "t3" {
+			e.srv.SeedHostAlias(h.UUID, opnsensetest.HostAlias{Enabled: "1", Hostname: "t3-alt", Domain: "other.home.arpa"})
+		}
+	}
+
+	// t3 cannot be deleted without its alias, so the wildcard is left out and
+	// both names keep their records.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa", "caddy_2": "*.ws.home.arpa"}))
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"app.other.home.arpa=192.168.1.10", "t3.ws.home.arpa=192.168.1.10", "workflows.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
 }
