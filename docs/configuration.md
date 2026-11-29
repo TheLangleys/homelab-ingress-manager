@@ -133,8 +133,7 @@ break the wildcard or be hidden by it:
 - **The router's own domain.** OPNsense adds records for itself under the
   domain set in System > Settings > General, such as `localhost.<domain>`,
   even with DHCP registration off. A wildcard on that domain, or on a domain
-  it sits under, stops
-  Unbound from starting.
+  it sits under, stops Unbound from starting.
 - **DHCP registration.** Registered DHCP leases and static mappings become
   records in Unbound. One at or under the wildcard's domain stops Unbound
   from starting. Don't use the domain, or a name under it, as a DHCP domain.
