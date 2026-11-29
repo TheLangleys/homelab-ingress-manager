@@ -15,6 +15,29 @@ type HostOverride struct {
 	RR          string `json:"rr"`
 	Server      string `json:"server"`
 	Description string `json:"description"`
+	// Aliases are the host's aliases (Overrides > Hosts > Aliases), read from
+	// the search response. They are never sent: OPNsense deletes a host's
+	// aliases along with it, and this client does not create them.
+	Aliases []HostAlias `json:"-"`
+}
+
+// HostAlias is an alias of a host override. OPNsense renders it as another
+// name for the host's address. Hostname and Domain are the effective names:
+// a blank field in OPNsense falls back to the host's.
+type HostAlias struct {
+	UUID        string
+	Enabled     string
+	Hostname    string
+	Domain      string
+	Description string
+}
+
+// FQDN returns hostname.domain.
+func (a HostAlias) FQDN() string {
+	if a.Hostname == "" {
+		return a.Domain
+	}
+	return a.Hostname + "." + a.Domain
 }
 
 // FQDN returns hostname.domain.
@@ -27,13 +50,41 @@ func (h HostOverride) FQDN() string {
 
 // SearchHostOverrides returns all Unbound host overrides.
 func (c *Client) SearchHostOverrides(ctx context.Context) ([]HostOverride, error) {
+	// OPNsense lists each host's aliases under "_children". A child row is a
+	// copy of its host with the alias's own enabled, hostname, domain and
+	// description, which may be blank.
+	type row struct {
+		HostOverride
+		Children []struct {
+			UUID        string `json:"uuid"`
+			Enabled     string `json:"enabled"`
+			Hostname    string `json:"hostname"`
+			Domain      string `json:"domain"`
+			Description string `json:"description"`
+		} `json:"_children"`
+	}
 	var res struct {
-		Rows []HostOverride `json:"rows"`
+		Rows []row `json:"rows"`
 	}
 	if err := c.post(ctx, "/api/unbound/settings/search_host_override", searchRequest, &res); err != nil {
 		return nil, fmt.Errorf("search host overrides: %w", err)
 	}
-	return res.Rows, nil
+	hosts := make([]HostOverride, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		h := r.HostOverride
+		for _, c := range r.Children {
+			a := HostAlias{UUID: c.UUID, Enabled: c.Enabled, Hostname: c.Hostname, Domain: c.Domain, Description: c.Description}
+			if a.Hostname == "" {
+				a.Hostname = h.Hostname
+			}
+			if a.Domain == "" {
+				a.Domain = h.Domain
+			}
+			h.Aliases = append(h.Aliases, a)
+		}
+		hosts = append(hosts, h)
+	}
+	return hosts, nil
 }
 
 // AddHostOverride creates a host override and returns its UUID.

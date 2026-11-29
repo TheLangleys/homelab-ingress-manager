@@ -126,3 +126,53 @@ func TestHTTPErrorIsAnError(t *testing.T) {
 		t.Fatalf("expected 500 error, got %v", err)
 	}
 }
+
+func TestSearchHostOverridesReadsAliases(t *testing.T) {
+	srv, c := newClient(t)
+	ctx := context.Background()
+	host := srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "home.arpa", RR: "A", Server: "192.168.1.5", Description: "manual"})
+	srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "solo", Domain: "home.arpa", RR: "A", Server: "192.168.1.6"})
+	srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "files", Domain: "ws.home.arpa", Description: "alias"})
+	srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "0", Hostname: "", Domain: "lan"})
+	srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "media", Domain: ""})
+
+	rows, err := c.SearchHostOverrides(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("aliases must not become rows: %+v", rows)
+	}
+	var got []string
+	for _, a := range rows[0].Aliases {
+		got = append(got, a.FQDN()+"/"+a.Enabled)
+	}
+	if strings.Join(got, ",") != "files.ws.home.arpa/1,nas.lan/0,media.home.arpa/1" {
+		t.Fatalf("aliases = %v", got)
+	}
+	if len(rows[1].Aliases) != 0 {
+		t.Fatalf("unexpected aliases on %s: %+v", rows[1].FQDN(), rows[1].Aliases)
+	}
+
+	// Aliases are never sent back, so an add cannot carry them.
+	if _, err := c.AddHostOverride(ctx, rows[0]); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(srv.HostAliases()); n != 3 {
+		t.Fatalf("add changed aliases: %d", n)
+	}
+}
+
+func TestDeletingHostDeletesItsAliases(t *testing.T) {
+	srv, c := newClient(t)
+	host := srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "home.arpa", RR: "A", Server: "192.168.1.5"})
+	other := srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "pi", Domain: "home.arpa", RR: "A", Server: "192.168.1.7"})
+	srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "files"})
+	srv.SeedHostAlias(other, opnsensetest.HostAlias{Enabled: "1", Hostname: "dns"})
+	if err := c.DelHostOverride(context.Background(), host); err != nil {
+		t.Fatal(err)
+	}
+	if a := srv.HostAliases(); len(a) != 1 || a[0].Hostname != "dns" {
+		t.Fatalf("aliases after delete = %+v", a)
+	}
+}

@@ -35,6 +35,17 @@ type HostOverride struct {
 	Description string `json:"description"`
 }
 
+// HostAlias is a stored alias of a host override. Blank Hostname or Domain
+// fall back to the host's, as in OPNsense.
+type HostAlias struct {
+	UUID        string `json:"uuid"`
+	Host        string `json:"-"`
+	Enabled     string `json:"enabled"`
+	Hostname    string `json:"hostname"`
+	Domain      string `json:"domain"`
+	Description string `json:"description"`
+}
+
 // NATRule is a stored destination NAT rule.
 type NATRule struct {
 	UUID               string
@@ -56,12 +67,13 @@ type NATRule struct {
 type Server struct {
 	*httptest.Server
 
-	mu    sync.Mutex
-	seq   int
-	hosts []HostOverride
-	rules []NATRule
-	calls map[string]int
-	fail  map[string]int
+	mu      sync.Mutex
+	seq     int
+	hosts   []HostOverride
+	aliases []HostAlias
+	rules   []NATRule
+	calls   map[string]int
+	fail    map[string]int
 }
 
 // New starts a fake server that is closed when the test ends.
@@ -89,6 +101,24 @@ func (s *Server) SeedHostOverride(h HostOverride) string {
 	h.UUID = s.nextUUID()
 	s.hosts = append(s.hosts, h)
 	return h.UUID
+}
+
+// SeedHostAlias stores a as an alias of the host with UUID host, as if it had
+// been created through the UI, and returns its UUID.
+func (s *Server) SeedHostAlias(host string, a HostAlias) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a.UUID = s.nextUUID()
+	a.Host = host
+	s.aliases = append(s.aliases, a)
+	return a.UUID
+}
+
+// HostAliases returns a copy of the stored host aliases.
+func (s *Server) HostAliases() []HostAlias {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]HostAlias(nil), s.aliases...)
 }
 
 // SeedNATRule stores r as if it had been created through the UI and returns its UUID.
@@ -181,8 +211,36 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
+// searchHosts mirrors OPNsense's searchHostOverrideAction: each alias is a
+// "_children" row that copies its host and overrides enabled, hostname,
+// domain and description with the alias's own, possibly blank, values.
 func (s *Server) searchHosts(w http.ResponseWriter, _ *http.Request) {
-	search(w, s.HostOverrides())
+	hosts, aliases := s.HostOverrides(), s.HostAliases()
+	rows := make([]map[string]any, 0, len(hosts))
+	for _, h := range hosts {
+		row := map[string]any{
+			"uuid": h.UUID, "enabled": h.Enabled, "hostname": h.Hostname, "domain": h.Domain,
+			"rr": h.RR, "server": h.Server, "description": h.Description, "isAlias": false,
+		}
+		var children []map[string]any
+		for _, a := range aliases {
+			if a.Host != h.UUID {
+				continue
+			}
+			child := map[string]any{}
+			for k, v := range row {
+				child[k] = v
+			}
+			child["uuid"], child["isAlias"] = a.UUID, true
+			child["enabled"], child["hostname"], child["domain"], child["description"] = a.Enabled, a.Hostname, a.Domain, a.Description
+			children = append(children, child)
+		}
+		if children != nil {
+			row["_children"] = children
+		}
+		rows = append(rows, row)
+	}
+	search(w, rows)
 }
 
 var (
@@ -229,6 +287,14 @@ func (s *Server) delHost(w http.ResponseWriter, r *http.Request) {
 	for i, h := range s.hosts {
 		if h.UUID == uuid {
 			s.hosts = append(s.hosts[:i], s.hosts[i+1:]...)
+			// Like OPNsense, deleting a host deletes its aliases.
+			kept := s.aliases[:0]
+			for _, a := range s.aliases {
+				if a.Host != uuid {
+					kept = append(kept, a)
+				}
+			}
+			s.aliases = kept
 			writeJSON(w, map[string]string{"result": "deleted"})
 			return
 		}
