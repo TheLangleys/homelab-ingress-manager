@@ -79,8 +79,11 @@ type Server struct {
 	aliases []HostAlias
 	rules   []NATRule
 	reloads []Snapshot
-	calls   map[string]int
-	fail    map[string]int
+	// failedReloads is how many Unbound reconfigures still answer HTTP 200
+	// with status "failed".
+	failedReloads int
+	calls         map[string]int
+	fail          map[string]int
 }
 
 // New starts a fake server that is closed when the test ends.
@@ -119,6 +122,14 @@ func (s *Server) SeedHostAlias(host string, a HostAlias) string {
 	a.Host = host
 	s.aliases = append(s.aliases, a)
 	return a.UUID
+}
+
+// FailReloadStatus makes the next n Unbound reconfigures answer HTTP 200 with
+// status "failed", as OPNsense does when the service action fails.
+func (s *Server) FailReloadStatus(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failedReloads = n
 }
 
 // Reloads returns what each successful Unbound reconfigure applied, oldest first.
@@ -227,6 +238,12 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) reconfigureUnbound(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	if s.failedReloads > 0 {
+		s.failedReloads--
+		s.mu.Unlock()
+		writeJSON(w, map[string]string{"status": "failed", "status_msg": "Unbound failed to start"})
+		return
+	}
 	s.reloads = append(s.reloads, Snapshot{
 		Hosts:   append([]HostOverride(nil), s.hosts...),
 		Aliases: append([]HostAlias(nil), s.aliases...),

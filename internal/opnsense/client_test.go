@@ -135,6 +135,8 @@ func TestSearchHostOverridesReadsAliases(t *testing.T) {
 	srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "files", Domain: "ws.home.arpa", Description: "alias"})
 	srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "0", Hostname: "", Domain: "lan"})
 	srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "media", Domain: ""})
+	// OPNsense's renderer treats "0" as empty, like PHP's empty().
+	srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "0", Domain: "0"})
 
 	rows, err := c.SearchHostOverrides(ctx)
 	if err != nil {
@@ -147,7 +149,7 @@ func TestSearchHostOverridesReadsAliases(t *testing.T) {
 	for _, a := range rows[0].Aliases {
 		got = append(got, a.FQDN()+"/"+a.Enabled)
 	}
-	if strings.Join(got, ",") != "files.ws.home.arpa/1,nas.lan/0,media.home.arpa/1" {
+	if strings.Join(got, ",") != "files.ws.home.arpa/1,nas.lan/0,media.home.arpa/1,nas.home.arpa/1" {
 		t.Fatalf("aliases = %v", got)
 	}
 	if len(rows[1].Aliases) != 0 {
@@ -158,7 +160,7 @@ func TestSearchHostOverridesReadsAliases(t *testing.T) {
 	if _, err := c.AddHostOverride(ctx, rows[0]); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(srv.HostAliases()); n != 3 {
+	if n := len(srv.HostAliases()); n != 4 {
 		t.Fatalf("add changed aliases: %d", n)
 	}
 }
@@ -174,5 +176,17 @@ func TestDeletingHostDeletesItsAliases(t *testing.T) {
 	}
 	if a := srv.HostAliases(); len(a) != 1 || a[0].Hostname != "dns" {
 		t.Fatalf("aliases after delete = %+v", a)
+	}
+}
+
+func TestReconfigureUnboundReportsFailedStatus(t *testing.T) {
+	srv, c := newClient(t)
+	srv.FailReloadStatus(1)
+	err := c.ReconfigureUnbound(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "Unbound failed to start") {
+		t.Fatalf("expected the failed status to be reported, got %v", err)
+	}
+	if err := c.ReconfigureUnbound(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
