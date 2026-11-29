@@ -1,11 +1,13 @@
 // Package reconciler keeps OPNsense host overrides and port forwards in sync
 // with the labels of running Docker containers.
 //
-// Reconciliation is stateless: every pass computes the desired set of records
-// from the running containers, lists the records this instance owns in
-// OPNsense (identified by a tag at the start of their description), then adds
-// what is missing and deletes what is no longer wanted. Records without the
-// tag are never modified.
+// Every pass computes the desired set of records from the running containers,
+// lists the records this instance owns in OPNsense (identified by a tag at the
+// start of their description), then adds what is missing and deletes what is
+// no longer wanted. Records without the tag are never modified. The only state
+// kept between passes is whether Unbound has yet to load this instance's host
+// override changes, and which names it would stop answering if it did (see
+// reconcileDNS).
 package reconciler
 
 import (
@@ -15,6 +17,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
@@ -78,6 +81,16 @@ type Reconciler struct {
 	hosts []DockerHost
 	log   *zap.Logger
 	tag   string
+
+	// mu serializes passes. The fields below carry Unbound's state between
+	// passes when a pass changes host overrides but does not reload Unbound.
+	mu sync.Mutex
+	// unloaded is set while OPNsense holds host override changes Unbound has
+	// not loaded.
+	unloaded bool
+	// withheld holds the wanted names Unbound still answers that the changes
+	// it has not loaded would stop answering.
+	withheld map[string]bool
 }
 
 // New creates a Reconciler.
@@ -204,16 +217,32 @@ func (r *Reconciler) desiredHostOverrides(containers []runningContainer) map[str
 //   - Owned exact records at or under a wildcard's domain are dropped; the
 //     wildcard answers for them with the same address.
 //   - Nothing is added at or under the domain of a wildcard this instance
-//     does not own.
+//     does not own, whether it is a host override or an alias.
 //   - A wildcard is added only once no other owned record remains under its
 //     domain, and a record only once no owned wildcard over it remains, for
-//     example after a failed delete. The pass still reconfigures Unbound, so
-//     each add must leave a configuration it will load.
+//     example after a failed delete.
+//
+// Writes go to OPNsense's configuration; Unbound serves them only after a
+// reconfigure. The pass reconfigures Unbound when it or an earlier pass
+// changed host overrides, unless the records would then break Unbound or
+// stop it answering a wanted name it answers now. A conversion between a
+// wildcard and exact records whose add fails is one such case. Then the pass
+// reports an error and Unbound keeps its current configuration until a later
+// pass completes the change. That memory is lost on restart: the first change
+// after one loads whatever OPNsense holds, as long as Unbound would load it.
 func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningContainer) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	desired := r.desiredHostOverrides(containers)
 	existing, err := r.gw.SearchHostOverrides(ctx)
 	if err != nil {
 		return err
+	}
+
+	wanted := map[string]bool{}
+	for _, h := range desired {
+		wanted[strings.ToLower(h.FQDN())] = true
 	}
 
 	var errs []error
@@ -229,9 +258,24 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 		}
 		for _, a := range h.Aliases {
 			unmanaged[strings.ToLower(a.FQDN())] = true
+			if a.Hostname == "*" {
+				unmanagedWildcards = append(unmanagedWildcards, strings.ToLower(a.Domain))
+			}
 		}
 	}
 	r.planWildcards(desired, unmanaged, unmanagedWildcards)
+
+	// state tracks what OPNsense holds through the writes below, and answered
+	// which wanted names Unbound answers now. A name is wanted when a
+	// container asks for it, unless it is a wildcard planWildcards left out.
+	state := newDNSNames(existing)
+	answered := map[string]bool{}
+	for n := range wanted {
+		if strings.HasPrefix(n, "*.") && !hasFQDN(desired, n) {
+			continue
+		}
+		answered[n] = r.withheld[n] || state.answers(n)
+	}
 
 	// remaining holds the names of owned records still in OPNsense after the
 	// deletes below.
@@ -259,6 +303,7 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 			continue
 		}
 		changed = true
+		state.remove(h.FQDN(), h.Enabled == "1")
 		r.log.Info("removed host override", zap.String("fqdn", h.FQDN()), zap.String("uuid", h.UUID))
 	}
 
@@ -287,15 +332,101 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 			continue
 		}
 		changed = true
+		state.add(h.FQDN(), true)
 		r.log.Info("added host override", zap.String("fqdn", h.FQDN()), zap.String("server", h.Server), zap.String("uuid", uuid))
 	}
 
-	if changed {
-		if err := r.gw.ReconfigureUnbound(ctx); err != nil {
-			errs = append(errs, err)
+	if !changed && !r.unloaded {
+		return errors.Join(errs...)
+	}
+	r.unloaded = true
+	var lost []string
+	for _, n := range sortedKeys(answered) {
+		if answered[n] && !state.answers(n) {
+			lost = append(lost, n)
 		}
 	}
+	r.withheld = map[string]bool{}
+	for _, n := range lost {
+		r.withheld[n] = true
+	}
+	if name, wildcard := state.conflict(); name != "" {
+		errs = append(errs, fmt.Errorf("not reloading Unbound: %s is inside the redirect zone of %s, so Unbound would refuse the configuration", name, wildcard))
+	} else if len(lost) > 0 {
+		errs = append(errs, fmt.Errorf("not reloading Unbound until a later pass completes the change: it would stop answering %s", strings.Join(lost, ", ")))
+	} else if err := r.gw.ReconfigureUnbound(ctx); err != nil {
+		errs = append(errs, err)
+	} else {
+		r.unloaded = false
+	}
 	return errors.Join(errs...)
+}
+
+// hasFQDN reports whether a record in records has the lowercased name fqdn.
+func hasFQDN(records map[string]opnsense.HostOverride, fqdn string) bool {
+	for _, h := range records {
+		if strings.ToLower(h.FQDN()) == fqdn {
+			return true
+		}
+	}
+	return false
+}
+
+// dnsNames counts, for each lowercased name, the host override and alias rows
+// holding it that Unbound serves: enabled ones, and for an alias, ones on an
+// enabled host.
+type dnsNames struct {
+	served map[string]int
+}
+
+func newDNSNames(existing []opnsense.HostOverride) *dnsNames {
+	n := &dnsNames{served: map[string]int{}}
+	for _, h := range existing {
+		n.add(h.FQDN(), h.Enabled == "1")
+		for _, a := range h.Aliases {
+			n.add(a.FQDN(), h.Enabled == "1" && a.Enabled == "1")
+		}
+	}
+	return n
+}
+
+func (n *dnsNames) add(fqdn string, served bool) {
+	fqdn = strings.ToLower(fqdn)
+	if served {
+		n.served[fqdn]++
+	}
+}
+
+func (n *dnsNames) remove(fqdn string, served bool) {
+	fqdn = strings.ToLower(fqdn)
+	if served {
+		if n.served[fqdn]--; n.served[fqdn] <= 0 {
+			delete(n.served, fqdn)
+		}
+	}
+}
+
+// answers reports whether Unbound would answer fqdn: a served row holds it, or
+// a served wildcard's domain does.
+func (n *dnsNames) answers(fqdn string) bool {
+	fqdn = strings.ToLower(fqdn)
+	return n.served[fqdn] > 0 || coveringWildcard(n.served, fqdn) != ""
+}
+
+// conflict returns the first served name at or under the domain of a served
+// wildcard, and that wildcard, or two empty strings when Unbound would load
+// the served rows.
+func (n *dnsNames) conflict() (name, wildcard string) {
+	for _, w := range sortedKeys(n.served) {
+		domain, ok := strings.CutPrefix(w, "*.")
+		if !ok {
+			continue
+		}
+		if name := firstWithin(n.served, domain, w); name != "" {
+			return name, w
+		}
+	}
+	return "", ""
 }
 
 // planWildcards applies the wildcard rules of reconcileDNS to desired. An owned
@@ -344,7 +475,7 @@ func within(fqdn, domain string) bool {
 // coveringWildcard returns the wildcard in names, such as "*.ws.home.arpa",
 // whose domain holds fqdn, other than fqdn itself. It returns "" when there
 // is none.
-func coveringWildcard(names map[string]bool, fqdn string) string {
+func coveringWildcard[V any](names map[string]V, fqdn string) string {
 	var found []string
 	for n := range names {
 		if domain, ok := strings.CutPrefix(n, "*."); ok && n != fqdn && within(fqdn, domain) {
@@ -360,7 +491,7 @@ func coveringWildcard(names map[string]bool, fqdn string) string {
 
 // firstWithin returns the first name in names, in sorted order, that is at or
 // under domain, other than except. It returns "" when there is none.
-func firstWithin(names map[string]bool, domain, except string) string {
+func firstWithin[V any](names map[string]V, domain, except string) string {
 	var found []string
 	for n := range names {
 		if n != except && within(n, domain) {

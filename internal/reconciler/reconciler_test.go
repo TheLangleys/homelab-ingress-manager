@@ -277,21 +277,32 @@ func waitFor(t *testing.T, cond func() bool) {
 }
 
 // unboundLoads applies Unbound's rule for redirect zones to the fake's final
-// records: OPNsense renders an enabled "*" host override as a redirect zone
-// for its domain, and Unbound refuses to start with any other record at or
-// under it ("local-data in redirect zone must reside at top of zone").
+// records and to every configuration Unbound was reconfigured with: no
+// enabled record or alias may sit at or under the domain of an enabled
+// wildcard, other than the wildcard itself.
 func unboundLoads(t *testing.T, srv *opnsensetest.Server) {
 	t.Helper()
-	hosts := srv.HostOverrides()
+	for i, snap := range srv.Reloads() {
+		if n, zone := redirectConflict(snap); n != "" {
+			t.Fatalf("reload %d: Unbound would not start: %s is inside redirect zone %s", i+1, n, zone)
+		}
+	}
+	if n, zone := redirectConflict(opnsensetest.Snapshot{Hosts: srv.HostOverrides(), Aliases: srv.HostAliases()}); n != "" {
+		t.Fatalf("Unbound would not start: %s is inside redirect zone %s", n, zone)
+	}
+}
+
+// servedNames returns the names an Unbound configuration holds.
+func servedNames(snap opnsensetest.Snapshot) []string {
 	byUUID := map[string]opnsensetest.HostOverride{}
 	var names []string
-	for _, h := range hosts {
+	for _, h := range snap.Hosts {
 		byUUID[h.UUID] = h
 		if h.Enabled == "1" {
 			names = append(names, strings.ToLower(h.Hostname+"."+h.Domain))
 		}
 	}
-	for _, a := range srv.HostAliases() {
+	for _, a := range snap.Aliases {
 		h, ok := byUUID[a.Host]
 		if !ok || h.Enabled != "1" || a.Enabled != "1" {
 			continue
@@ -305,18 +316,49 @@ func unboundLoads(t *testing.T, srv *opnsensetest.Server) {
 		}
 		names = append(names, strings.ToLower(host+"."+domain))
 	}
-	for _, h := range hosts {
-		if h.Enabled != "1" || h.Hostname != "*" {
+	return names
+}
+
+func redirectConflict(snap opnsensetest.Snapshot) (name, zone string) {
+	names := servedNames(snap)
+	for _, w := range names {
+		zone, ok := strings.CutPrefix(w, "*.")
+		if !ok {
 			continue
 		}
-		zone := strings.ToLower(h.Domain)
 		for _, n := range names {
-			if n != "*."+zone && (n == "."+zone || strings.HasSuffix(n, "."+zone)) {
-				t.Fatalf("Unbound would not start: %s is inside redirect zone %s", n, zone)
+			if n != w && (n == zone || strings.HasSuffix(n, "."+zone)) {
+				return n, zone
 			}
 		}
 	}
+	return "", ""
 }
+
+// lastReloadAnswers fails unless the last configuration Unbound was
+// reconfigured with answers each name, directly or through a wildcard.
+func lastReloadAnswers(t *testing.T, srv *opnsensetest.Server, names ...string) {
+	t.Helper()
+	reloads := srv.Reloads()
+	if len(reloads) == 0 {
+		t.Fatal("Unbound was never reconfigured")
+	}
+	served := servedNames(reloads[len(reloads)-1])
+	for _, want := range names {
+		ok := false
+		for _, n := range served {
+			zone, wild := strings.CutPrefix(n, "*.")
+			if n == want || (wild && (want == zone || strings.HasSuffix(want, "."+zone))) {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Errorf("Unbound does not answer %s; it serves %v", want, served)
+		}
+	}
+}
+
+func reloads(srv *opnsensetest.Server) int { return len(srv.Reloads()) }
 
 func TestWildcardSiteCreatesWildcardOverride(t *testing.T) {
 	e := setup(t, Config{})
@@ -469,4 +511,157 @@ func TestRecordsWaitForFailedWildcardDelete(t *testing.T) {
 	e.reconcile(t)
 	equal(t, e.fqdns(), []string{"t3.ws.home.arpa=192.168.1.10"})
 	unboundLoads(t, e.srv)
+}
+
+func TestNothingAddedUnderWildcardAlias(t *testing.T) {
+	t.Run("explicit", func(t *testing.T) {
+		e := setup(t, Config{})
+		host := e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+		e.srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "*", Domain: "ws.home.arpa"})
+		e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "app.other.home.arpa"}))
+		e.reconcile(t)
+		equal(t, e.fqdns(), []string{"app.other.home.arpa=192.168.1.10", "nas.home.arpa=192.168.1.99"})
+		unboundLoads(t, e.srv)
+	})
+
+	t.Run("hostname from a wildcard host", func(t *testing.T) {
+		e := setup(t, Config{})
+		e.local.set(ctr("ws", map[string]string{"caddy": "*.ws.home.arpa"}))
+		e.reconcile(t)
+		uuid := e.srv.HostOverrides()[0].UUID
+		// Someone adds an alias in another domain to the owned wildcard. Its
+		// blank hostname makes it *.other.home.arpa.
+		e.srv.SeedHostAlias(uuid, opnsensetest.HostAlias{Enabled: "1", Domain: "other.home.arpa"})
+		e.local.set(ctr("ws", map[string]string{"caddy_0": "*.ws.home.arpa", "caddy_1": "app.other.home.arpa"}))
+		e.reconcile(t)
+		equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10"})
+		unboundLoads(t, e.srv)
+	})
+}
+
+func TestFailedWildcardAddKeepsAnswers(t *testing.T) {
+	e := setup(t, Config{})
+	exact := map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa"}
+	e.local.set(ctr("ws", exact))
+	e.reconcile(t)
+
+	// Both exact records are deleted, then adding the wildcard fails. Unbound
+	// must keep answering t3 and workflows from its current configuration.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa", "caddy_2": "*.ws.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+	equal(t, e.fqdns(), nil)
+	if n := reloads(e.srv); n != 1 {
+		t.Fatalf("expected no reload after the failed add, got %d reloads", n)
+	}
+
+	// The add fails again while another, unrelated record is added. Unbound
+	// still answers the names, so the reload still waits.
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+	if n := reloads(e.srv); n != 1 {
+		t.Fatalf("expected no reload while the names would be lost, got %d reloads", n)
+	}
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa")
+
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10", "app.other.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestFailedExactAddKeepsWildcardAnswers(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa", "caddy_2": "*.ws.home.arpa"}))
+	e.reconcile(t)
+
+	// The wildcard label goes. The wildcard is deleted and t3 is added, but
+	// adding workflows fails.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+	if n := reloads(e.srv); n != 1 {
+		t.Fatalf("expected no reload after the failed add, got %d reloads", n)
+	}
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa")
+
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"t3.ws.home.arpa=192.168.1.10", "workflows.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestNoReloadWhileWildcardConflictRemains(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		add    func(srv *opnsensetest.Server)
+		served string
+	}{
+		{"host override", func(srv *opnsensetest.Server) {
+			srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+		}, "nas.ws.home.arpa=192.168.1.99"},
+		{"alias", func(srv *opnsensetest.Server) {
+			host := srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+			srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "files", Domain: "ws.home.arpa"})
+		}, "nas.home.arpa=192.168.1.99"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := setup(t, Config{})
+			e.local.set(ctr("ws", map[string]string{"caddy_0": "*.ws.home.arpa", "caddy_1": "t3.ws.home.arpa"}))
+			e.reconcile(t)
+
+			// Someone adds a name under the wildcard, and deleting the
+			// wildcard fails while an unrelated record is added. Reloading
+			// now would load the conflict.
+			tc.add(e.srv)
+			e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+			e.srv.FailNext("/api/unbound/settings/del_host_override", 1)
+			if err := e.r.Reconcile(context.Background()); err == nil {
+				t.Fatal("expected the failed delete to be reported")
+			}
+			if n := reloads(e.srv); n != 1 {
+				t.Fatalf("expected no reload while the conflict remains, got %d reloads", n)
+			}
+
+			e.reconcile(t)
+			want := []string{"app.other.home.arpa=192.168.1.10", tc.served, "t3.ws.home.arpa=192.168.1.10"}
+			sort.Strings(want)
+			equal(t, e.fqdns(), want)
+			lastReloadAnswers(t, e.srv, "app.other.home.arpa", "t3.ws.home.arpa")
+			unboundLoads(t, e.srv)
+		})
+	}
+}
+
+func TestSkippedReloadRunsOnALaterPassWithoutChanges(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa"}))
+	e.reconcile(t)
+
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.ws.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+
+	// The container goes: this pass writes nothing, but Unbound still has to
+	// load the deleted t3.
+	e.local.set()
+	e.reconcile(t)
+	if n := reloads(e.srv); n != 2 {
+		t.Fatalf("expected the deferred reload, got %d reloads", n)
+	}
+	equal(t, servedNames(e.srv.Reloads()[1]), nil)
+
+	e.reconcile(t)
+	if n := reloads(e.srv); n != 2 {
+		t.Fatalf("expected no further reload, got %d reloads", n)
+	}
 }

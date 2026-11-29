@@ -63,6 +63,12 @@ type NATRule struct {
 	Description        string
 }
 
+// Snapshot is the host overrides and aliases Unbound was reconfigured with.
+type Snapshot struct {
+	Hosts   []HostOverride
+	Aliases []HostAlias
+}
+
 // Server is a fake OPNsense instance.
 type Server struct {
 	*httptest.Server
@@ -72,6 +78,7 @@ type Server struct {
 	hosts   []HostOverride
 	aliases []HostAlias
 	rules   []NATRule
+	reloads []Snapshot
 	calls   map[string]int
 	fail    map[string]int
 }
@@ -84,7 +91,7 @@ func New(t testing.TB) *Server {
 	mux.HandleFunc("/api/unbound/settings/search_host_override", s.searchHosts)
 	mux.HandleFunc("/api/unbound/settings/add_host_override", s.addHost)
 	mux.HandleFunc("/api/unbound/settings/del_host_override/{uuid}", s.delHost)
-	mux.HandleFunc("/api/unbound/service/reconfigure", s.status)
+	mux.HandleFunc("/api/unbound/service/reconfigure", s.reconfigureUnbound)
 	mux.HandleFunc("/api/firewall/d_nat/search_rule", s.searchRules)
 	mux.HandleFunc("/api/firewall/d_nat/add_rule", s.addRule)
 	mux.HandleFunc("/api/firewall/d_nat/del_rule/{uuid}", s.delRule)
@@ -112,6 +119,13 @@ func (s *Server) SeedHostAlias(host string, a HostAlias) string {
 	a.Host = host
 	s.aliases = append(s.aliases, a)
 	return a.UUID
+}
+
+// Reloads returns what each successful Unbound reconfigure applied, oldest first.
+func (s *Server) Reloads() []Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Snapshot(nil), s.reloads...)
 }
 
 // HostAliases returns a copy of the stored host aliases.
@@ -209,6 +223,16 @@ func failed(w http.ResponseWriter, validations map[string]string) {
 
 func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]string{"status": "ok"})
+}
+
+func (s *Server) reconfigureUnbound(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.reloads = append(s.reloads, Snapshot{
+		Hosts:   append([]HostOverride(nil), s.hosts...),
+		Aliases: append([]HostAlias(nil), s.aliases...),
+	})
+	s.mu.Unlock()
+	s.status(w, r)
 }
 
 // searchHosts mirrors OPNsense's searchHostOverrideAction: each alias is a
