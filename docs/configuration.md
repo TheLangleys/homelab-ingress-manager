@@ -116,7 +116,9 @@ zone, so the wildcard must be the only record under its domain:
   other names then get their own records again.
 - No record is added at or under the domain of a wildcard this instance does
   not own. That includes a wildcard alias: an alias with host `*`, or with a
-  blank host on a wildcard override.
+  blank or `0` host on a wildcard override. OPNsense treats an alias host or
+  domain of `0` as blank. Only A and AAAA overrides make wildcards; a TXT or
+  MX override with host `*` is an ordinary record named `*`.
 - Unbound is not reconfigured while its records would break it, or while they
   would stop answering a name it answers now that a container still wants.
   Switching between a wildcard and exact records deletes before it adds, so
@@ -124,7 +126,8 @@ zone, so the wildcard must be the only record under its domain:
   answering from its current configuration, and the next pass that completes
   the change reconfigures it. Other changes wait for it too. A restart
   forgets the gap, so the first change after one reconfigures Unbound with
-  whatever OPNsense holds, as long as Unbound would load it.
+  whatever OPNsense holds, as long as Unbound would load it. See
+  [Known limits](#known-limits-of-wildcard-overrides).
 
 **Reserve the domain for ingress.** The reconciler sees only host overrides
 and their aliases. Unbound has other sources it cannot check, and each can
@@ -132,8 +135,9 @@ break the wildcard or be hidden by it:
 
 - **The router's own domain.** OPNsense adds records for itself under the
   domain set in System > Settings > General, such as `localhost.<domain>`,
-  even with DHCP registration off. A wildcard on that domain, or on a domain
-  it sits under, stops Unbound from starting.
+  even with DHCP registration off. A wildcard on that domain itself stops
+  Unbound from starting. A router domain below the wildcard's domain is its
+  own local zone and keeps answering.
 - **DHCP registration.** Registered DHCP leases and static mappings become
   records in Unbound. One at or under the wildcard's domain stops Unbound
   from starting. Don't use the domain, or a name under it, as a DHCP domain.
@@ -142,9 +146,32 @@ break the wildcard or be hidden by it:
   elsewhere.
 - **Custom Unbound configuration.** A local zone for a more specific name
   under the domain takes precedence over the redirect.
-- **Records added by hand later.** Adding a host override under the domain
-  in OPNsense while the wildcard exists makes the next Unbound reload fail
-  until the reconciler removes the wildcard on its next pass.
+- **Records added by hand later.** Adding a host override or alias under
+  the domain in OPNsense while the wildcard exists stops Unbound when you
+  apply it, and DNS fails for the whole network. The reconciler cannot
+  prevent this. Its next pass removes the wildcard and reloads Unbound.
+
+#### Known limits of wildcard overrides
+
+The reconciler does not handle these. Each can stop Unbound or leave a name
+unanswered:
+
+- **Several instances on one OPNsense.** Each instance checks only its own
+  view before a reload, and one instance's reload applies changes another is
+  holding back. Use wildcard sites with one instance per OPNsense.
+- **A lost response.** When OPNsense saves a change but the reply never
+  arrives, the reconciler treats the change as not made, and may reload
+  without the record it meant to replace.
+- **A restart.** A reload that was held back or failed is forgotten. After a
+  restart, the next change reconfigures Unbound with whatever OPNsense holds,
+  as long as Unbound would load it, even if that drops a name.
+- **Saved but never loaded.** The reconciler treats what OPNsense holds at
+  the start of a pass as what Unbound serves. When an earlier reload failed,
+  that can hold back reloads for a name Unbound never answered.
+- **A disabled record by hand.** A disabled host override at a name the
+  container wants keeps the reconciler from adding its record. When the
+  wildcard answered that name, every reload is held back, with an error
+  naming it, until the disabled record is removed.
 
 A wildcard site usually needs `tls.on_demand` as well, because Caddy cannot
 get a certificate for every name ahead of time.
