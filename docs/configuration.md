@@ -115,12 +115,26 @@ zone, so the wildcard must be the only record under its domain:
   enabled or not. The reconciler logs a warning naming it. The container's
   other names then get their own records again.
 - No record is added at or under the domain of a wildcard this instance does
-  not own.
+  not own. That includes a wildcard alias: an alias with host `*`, or with a
+  blank host on a wildcard override.
+- Unbound is not reconfigured while its records would break it, or while they
+  would stop answering a name it answers now that a container still wants.
+  Switching between a wildcard and exact records deletes before it adds, so
+  a failed add leaves such a gap. The reconciler logs an error, Unbound keeps
+  answering from its current configuration, and the next pass that completes
+  the change reconfigures it. Other changes wait for it too. A restart
+  forgets the gap, so the first change after one reconfigures Unbound with
+  whatever OPNsense holds, as long as Unbound would load it.
 
 **Reserve the domain for ingress.** The reconciler sees only host overrides
 and their aliases. Unbound has other sources it cannot check, and each can
 break the wildcard or be hidden by it:
 
+- **The router's own domain.** OPNsense adds records for itself under the
+  domain set in System > Settings > General, such as `localhost.<domain>`,
+  even with DHCP registration off. A wildcard on that domain, or on a domain
+  it sits under, stops
+  Unbound from starting.
 - **DHCP registration.** Registered DHCP leases and static mappings become
   records in Unbound. One at or under the wildcard's domain stops Unbound
   from starting. Don't use the domain, or a name under it, as a DHCP domain.
