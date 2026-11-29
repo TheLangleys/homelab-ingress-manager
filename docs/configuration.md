@@ -101,15 +101,37 @@ gives `app.home.arpa`).
 
 A wildcard site such as `*.ws.home.arpa` becomes a wildcard override: host
 `*`, domain `ws.home.arpa`. OPNsense serves it as an Unbound redirect zone, so
-`ws.home.arpa` and every name under it resolve to `INGRESS_DNS_TARGET`. Other
-overrides under that domain no longer answer. Two rules keep that from
-reaching records this instance does not own:
+`ws.home.arpa` and every name under it resolve to `INGRESS_DNS_TARGET`.
+Unbound refuses to start when any other record sits at or under a redirect
+zone, so the wildcard must be the only record under its domain:
 
 - The domain under the wildcard needs at least three labels. `*.home.arpa` and
   `*.lan` are skipped, because they would capture a whole domain.
-- The wildcard is left out, and removed if it already exists, while an
-  override this instance does not own sits at or under its domain. The
-  reconciler logs a warning naming the override it would hide.
+- The container's other names under that domain, such as `t3.ws.home.arpa`,
+  get no record of their own. The wildcard answers for them with the same
+  address. They get their records back if the wildcard label goes.
+- The wildcard is left out, and removed if it already exists, while a host
+  override or alias this instance does not own sits at or under its domain,
+  enabled or not. The reconciler logs a warning naming it. The container's
+  other names then get their own records again.
+- No record is added at or under the domain of a wildcard this instance does
+  not own.
+
+**Reserve the domain for ingress.** The reconciler sees only host overrides
+and their aliases. Unbound has other sources it cannot check, and each can
+break the wildcard or be hidden by it:
+
+- **DHCP registration.** Registered DHCP leases and static mappings become
+  records in Unbound. One at or under the wildcard's domain stops Unbound
+  from starting. Don't use the domain, or a name under it, as a DHCP domain.
+- **Domain overrides (forwarding).** A query under the domain is answered by
+  the redirect, even when a domain override forwards a more specific name
+  elsewhere.
+- **Custom Unbound configuration.** A local zone for a more specific name
+  under the domain takes precedence over the redirect.
+- **Records added by hand later.** Adding a host override under the domain
+  in OPNsense while the wildcard exists makes the next Unbound reload fail
+  until the reconciler removes the wildcard on its next pass.
 
 A wildcard site usually needs `tls.on_demand` as well, because Caddy cannot
 get a certificate for every name ahead of time.

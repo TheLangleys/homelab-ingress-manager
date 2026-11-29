@@ -49,8 +49,12 @@ the reconciler checks what is already in OPNsense:
 
 - **DNS:** if an untagged override, or another instance's override, already
   exists for the same name, it logs a warning and skips the name. A wildcard
-  is also skipped, and an existing one removed, while such an override sits
-  at or under its domain, because the wildcard would hide it.
+  must be the only record under its domain, because Unbound will not start
+  otherwise. So a wildcard is skipped, and an existing one removed, while
+  such an override or any alias sits at or under its domain. Nothing is added
+  under a wildcard this instance does not own, and an owned record with
+  aliases is never deleted, because OPNsense deletes its aliases with it. See
+  [DNS host overrides](configuration.md#dns-host-overrides) for the full rules.
 - **NAT:** if any other rule already forwards the same interface, protocol
   and WAN port, it logs a warning and skips the rule.
 
