@@ -242,23 +242,28 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 
 	wanted := map[string]bool{}
 	for _, h := range desired {
-		wanted[strings.ToLower(h.FQDN())] = true
+		wanted[recordKey(h.FQDN(), h.RR)] = true
 	}
 
 	var errs []error
 	changed := false
+	// unmanaged holds the names of rows this instance does not own, and
+	// unmanagedRecords their names with record types.
 	unmanaged := map[string]bool{}
+	unmanagedRecords := map[string]bool{}
 	var unmanagedWildcards []string
 	for _, h := range existing {
 		if !r.owns(h.Description) {
 			unmanaged[strings.ToLower(h.FQDN())] = true
-			if h.Hostname == "*" {
+			unmanagedRecords[recordKey(h.FQDN(), h.RR)] = true
+			if h.Hostname == "*" && isAddress(h.RR) {
 				unmanagedWildcards = append(unmanagedWildcards, strings.ToLower(h.Domain))
 			}
 		}
 		for _, a := range h.Aliases {
 			unmanaged[strings.ToLower(a.FQDN())] = true
-			if a.Hostname == "*" {
+			unmanagedRecords[recordKey(a.FQDN(), h.RR)] = true
+			if a.Hostname == "*" && isAddress(h.RR) {
 				unmanagedWildcards = append(unmanagedWildcards, strings.ToLower(a.Domain))
 			}
 		}
@@ -266,15 +271,15 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 	r.planWildcards(desired, unmanaged, unmanagedWildcards)
 
 	// state tracks what OPNsense holds through the writes below, and answered
-	// which wanted names Unbound answers now. A name is wanted when a
+	// which wanted records Unbound answers now. A record is wanted when a
 	// container asks for it, unless it is a wildcard planWildcards left out.
 	state := newDNSNames(existing)
 	answered := map[string]bool{}
-	for n := range wanted {
-		if strings.HasPrefix(n, "*.") && !hasFQDN(desired, n) {
+	for k := range wanted {
+		if name, _ := splitRecordKey(k); strings.HasPrefix(name, "*.") && !hasFQDN(desired, name) {
 			continue
 		}
-		answered[n] = r.withheld[n] || state.answers(n)
+		answered[k] = r.withheld[k] || state.answers(k)
 	}
 
 	// remaining holds the names of owned records still in OPNsense after the
@@ -303,13 +308,13 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 			continue
 		}
 		changed = true
-		state.remove(h.FQDN(), h.Enabled == "1")
+		state.remove(h.FQDN(), h.RR, h.Enabled == "1")
 		r.log.Info("removed host override", zap.String("fqdn", h.FQDN()), zap.String("uuid", h.UUID))
 	}
 
 	for _, key := range sortedKeys(desired) {
 		h := desired[key]
-		if unmanaged[strings.ToLower(h.FQDN())] {
+		if unmanagedRecords[recordKey(h.FQDN(), h.RR)] {
 			r.log.Warn("host override exists but is not managed by this instance; leaving it alone",
 				zap.String("fqdn", h.FQDN()))
 			continue
@@ -332,7 +337,7 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 			continue
 		}
 		changed = true
-		state.add(h.FQDN(), true)
+		state.add(h.FQDN(), h.RR, true)
 		r.log.Info("added host override", zap.String("fqdn", h.FQDN()), zap.String("server", h.Server), zap.String("uuid", uuid))
 	}
 
@@ -372,9 +377,24 @@ func hasFQDN(records map[string]opnsense.HostOverride, fqdn string) bool {
 	return false
 }
 
-// dnsNames counts, for each lowercased name, the host override and alias rows
-// holding it that Unbound serves: enabled ones, and for an alias, ones on an
-// enabled host.
+// recordKey identifies a rendered record by its lowercased name and type,
+// such as "t3.ws.home.arpa A".
+func recordKey(fqdn, rr string) string {
+	return strings.ToLower(fqdn) + " " + strings.ToUpper(rr)
+}
+
+func splitRecordKey(k string) (name, rr string) {
+	name, rr, _ = strings.Cut(k, " ")
+	return name, rr
+}
+
+func isAddress(rr string) bool { return strings.EqualFold(rr, "A") || strings.EqualFold(rr, "AAAA") }
+
+// dnsNames counts the records Unbound serves from host overrides and their
+// aliases, by recordKey: enabled rows, and for an alias, ones on an enabled
+// host. An alias has its host's record type. OPNsense renders an A or AAAA
+// row with host "*" as a redirect zone for its domain; every other row,
+// including a TXT or MX row with host "*", is a record at its literal name.
 type dnsNames struct {
 	served map[string]int
 }
@@ -382,48 +402,74 @@ type dnsNames struct {
 func newDNSNames(existing []opnsense.HostOverride) *dnsNames {
 	n := &dnsNames{served: map[string]int{}}
 	for _, h := range existing {
-		n.add(h.FQDN(), h.Enabled == "1")
+		n.add(h.FQDN(), h.RR, h.Enabled == "1")
 		for _, a := range h.Aliases {
-			n.add(a.FQDN(), h.Enabled == "1" && a.Enabled == "1")
+			n.add(a.FQDN(), h.RR, h.Enabled == "1" && a.Enabled == "1")
 		}
 	}
 	return n
 }
 
-func (n *dnsNames) add(fqdn string, served bool) {
-	fqdn = strings.ToLower(fqdn)
+func (n *dnsNames) add(fqdn, rr string, served bool) {
 	if served {
-		n.served[fqdn]++
+		n.served[recordKey(fqdn, rr)]++
 	}
 }
 
-func (n *dnsNames) remove(fqdn string, served bool) {
-	fqdn = strings.ToLower(fqdn)
+func (n *dnsNames) remove(fqdn, rr string, served bool) {
+	k := recordKey(fqdn, rr)
 	if served {
-		if n.served[fqdn]--; n.served[fqdn] <= 0 {
-			delete(n.served, fqdn)
+		if n.served[k]--; n.served[k] <= 0 {
+			delete(n.served, k)
 		}
 	}
 }
 
-// answers reports whether Unbound would answer fqdn: a served row holds it, or
-// a served wildcard's domain does.
-func (n *dnsNames) answers(fqdn string) bool {
-	fqdn = strings.ToLower(fqdn)
-	return n.served[fqdn] > 0 || coveringWildcard(n.served, fqdn) != ""
+// zones returns the domains of the redirect zones the served rows make, with
+// the record type each answers.
+func (n *dnsNames) zones() map[string]bool {
+	zones := map[string]bool{}
+	for k := range n.served {
+		name, rr := splitRecordKey(k)
+		if domain, ok := strings.CutPrefix(name, "*."); ok && isAddress(rr) {
+			zones[domain+" "+rr] = true
+		}
+	}
+	return zones
 }
 
-// conflict returns the first served name at or under the domain of a served
-// wildcard, and that wildcard, or two empty strings when Unbound would load
+// answers reports whether Unbound would answer the record k: a served row
+// has its name and type, or a redirect zone of that type covers the name.
+// Redirect zones are A or AAAA only.
+func (n *dnsNames) answers(k string) bool {
+	if n.served[k] > 0 {
+		return true
+	}
+	name, rr := splitRecordKey(k)
+	for z := range n.zones() {
+		domain, zrr := splitRecordKey(z)
+		if zrr == rr && name != "*."+domain && within(name, domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// conflict returns the first served record, in sorted order, at or under the
+// domain of a redirect zone other than the zone's own wildcard rows, and that
+// zone's wildcard name. It returns two empty strings when Unbound would load
 // the served rows.
-func (n *dnsNames) conflict() (name, wildcard string) {
-	for _, w := range sortedKeys(n.served) {
-		domain, ok := strings.CutPrefix(w, "*.")
-		if !ok {
-			continue
-		}
-		if name := firstWithin(n.served, domain, w); name != "" {
-			return name, w
+func (n *dnsNames) conflict() (record, wildcard string) {
+	for _, z := range sortedKeys(n.zones()) {
+		domain, _ := splitRecordKey(z)
+		for _, k := range sortedKeys(n.served) {
+			name, rr := splitRecordKey(k)
+			if name == "*."+domain && isAddress(rr) {
+				continue
+			}
+			if within(name, domain) {
+				return k, "*." + domain
+			}
 		}
 	}
 	return "", ""

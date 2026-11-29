@@ -292,14 +292,17 @@ func unboundLoads(t *testing.T, srv *opnsensetest.Server) {
 	}
 }
 
-// servedNames returns the names an Unbound configuration holds.
-func servedNames(snap opnsensetest.Snapshot) []string {
+type servedRecord struct{ name, rr string }
+
+// servedRecords returns the records an Unbound configuration holds. An alias
+// has its host's record type.
+func servedRecords(snap opnsensetest.Snapshot) []servedRecord {
 	byUUID := map[string]opnsensetest.HostOverride{}
-	var names []string
+	var out []servedRecord
 	for _, h := range snap.Hosts {
 		byUUID[h.UUID] = h
 		if h.Enabled == "1" {
-			names = append(names, strings.ToLower(h.Hostname+"."+h.Domain))
+			out = append(out, servedRecord{strings.ToLower(h.Hostname + "." + h.Domain), h.RR})
 		}
 	}
 	for _, a := range snap.Aliases {
@@ -307,28 +310,45 @@ func servedNames(snap opnsensetest.Snapshot) []string {
 		if !ok || h.Enabled != "1" || a.Enabled != "1" {
 			continue
 		}
+		// OPNsense falls back with PHP's empty(), which treats "0" as empty.
 		host, domain := a.Hostname, a.Domain
-		if host == "" {
+		if host == "" || host == "0" {
 			host = h.Hostname
 		}
-		if domain == "" {
+		if domain == "" || domain == "0" {
 			domain = h.Domain
 		}
-		names = append(names, strings.ToLower(host+"."+domain))
+		out = append(out, servedRecord{strings.ToLower(host + "." + domain), h.RR})
+	}
+	return out
+}
+
+// servedNames returns the names of the records an Unbound configuration holds.
+func servedNames(snap opnsensetest.Snapshot) []string {
+	var names []string
+	for _, r := range servedRecords(snap) {
+		names = append(names, r.name)
 	}
 	return names
 }
 
+func isAddressRR(rr string) bool { return rr == "A" || rr == "AAAA" }
+
+// redirectConflict returns a record inside a redirect zone, which only an A
+// or AAAA row with host "*" makes, other than the zone's own wildcard rows.
 func redirectConflict(snap opnsensetest.Snapshot) (name, zone string) {
-	names := servedNames(snap)
-	for _, w := range names {
-		zone, ok := strings.CutPrefix(w, "*.")
-		if !ok {
+	recs := servedRecords(snap)
+	for _, w := range recs {
+		zone, ok := strings.CutPrefix(w.name, "*.")
+		if !ok || !isAddressRR(w.rr) {
 			continue
 		}
-		for _, n := range names {
-			if n != w && (n == zone || strings.HasSuffix(n, "."+zone)) {
-				return n, zone
+		for _, r := range recs {
+			if r.name == w.name && isAddressRR(r.rr) {
+				continue
+			}
+			if r.name == zone || strings.HasSuffix(r.name, "."+zone) {
+				return r.name + " " + r.rr, zone
 			}
 		}
 	}
@@ -336,24 +356,28 @@ func redirectConflict(snap opnsensetest.Snapshot) (name, zone string) {
 }
 
 // lastReloadAnswers fails unless the last configuration Unbound was
-// reconfigured with answers each name, directly or through a wildcard.
+// reconfigured with has an A answer for each name, directly or through a
+// wildcard.
 func lastReloadAnswers(t *testing.T, srv *opnsensetest.Server, names ...string) {
 	t.Helper()
 	reloads := srv.Reloads()
 	if len(reloads) == 0 {
 		t.Fatal("Unbound was never reconfigured")
 	}
-	served := servedNames(reloads[len(reloads)-1])
+	served := servedRecords(reloads[len(reloads)-1])
 	for _, want := range names {
 		ok := false
-		for _, n := range served {
-			zone, wild := strings.CutPrefix(n, "*.")
-			if n == want || (wild && (want == zone || strings.HasSuffix(want, "."+zone))) {
+		for _, r := range served {
+			if r.rr != "A" {
+				continue
+			}
+			zone, wild := strings.CutPrefix(r.name, "*.")
+			if r.name == want || (wild && (want == zone || strings.HasSuffix(want, "."+zone))) {
 				ok = true
 			}
 		}
 		if !ok {
-			t.Errorf("Unbound does not answer %s; it serves %v", want, served)
+			t.Errorf("Unbound has no A answer for %s; it serves %v", want, served)
 		}
 	}
 }
@@ -537,6 +561,73 @@ func TestNothingAddedUnderWildcardAlias(t *testing.T) {
 		equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10"})
 		unboundLoads(t, e.srv)
 	})
+}
+
+func TestNothingAddedUnderAliasNamedZeroOnWildcardHost(t *testing.T) {
+	// OPNsense renders an alias with hostname "0" with its host's hostname,
+	// here "*", so it is a redirect for other.home.arpa.
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.ws.home.arpa"}))
+	e.reconcile(t)
+	e.srv.SeedHostAlias(e.srv.HostOverrides()[0].UUID, opnsensetest.HostAlias{Enabled: "1", Hostname: "0", Domain: "other.home.arpa"})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "*.ws.home.arpa", "caddy_1": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10"})
+	unboundLoads(t, e.srv)
+}
+
+func TestManualTXTRecordDoesNotHideAddressAnswer(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "*.ws.home.arpa", "caddy_1": "t3.ws.home.arpa"}))
+	e.reconcile(t)
+
+	// A TXT record under the wildcard's domain: the wildcard goes, and t3
+	// gets its own A record next to the TXT one.
+	e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "t3", Domain: "ws.home.arpa", RR: "TXT", Description: "manual"})
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"t3.ws.home.arpa=", "t3.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestNoReloadWithLiteralWildcardTXTUnderRedirect(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "*.ws.home.arpa", "caddy_1": "t3.ws.home.arpa"}))
+	e.reconcile(t)
+
+	// A TXT alias with host "*" is a literal record below the redirect apex.
+	// Deleting the wildcard fails while an unrelated record is added, so the
+	// pass must not reload.
+	host := e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "note", Domain: "home.arpa", RR: "TXT", Description: "manual"})
+	e.srv.SeedHostAlias(host, opnsensetest.HostAlias{Enabled: "1", Hostname: "*", Domain: "ws.home.arpa"})
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/del_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed delete to be reported")
+	}
+	if n := reloads(e.srv); n != 1 {
+		t.Fatalf("expected no reload while the TXT record is under the redirect, got %d reloads", n)
+	}
+
+	e.reconcile(t)
+	lastReloadAnswers(t, e.srv, "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestReloadReportedFailedIsRetried(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.ws.home.arpa"}))
+	e.srv.FailReloadStatus(1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed reconfigure to be reported")
+	}
+	if n := reloads(e.srv); n != 0 {
+		t.Fatalf("expected no applied reload, got %d", n)
+	}
+
+	// Nothing to write, but the reload is still pending.
+	e.reconcile(t)
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa")
 }
 
 func TestFailedWildcardAddKeepsAnswers(t *testing.T) {
