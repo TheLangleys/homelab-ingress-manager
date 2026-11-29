@@ -191,6 +191,22 @@ func (r *Reconciler) desiredHostOverrides(containers []runningContainer) map[str
 	return desired
 }
 
+// reconcileDNS makes OPNsense's host overrides match desired.
+//
+// OPNsense serves a wildcard override (host "*") as an Unbound redirect zone
+// for its whole domain, and Unbound refuses to load a configuration with any
+// other record at or under a redirect zone. So under a wildcard's domain the
+// wildcard must be the only record:
+//
+//   - A wildcard is left out while a name this instance does not own sits at
+//     or under its domain. That includes every alias: this instance never
+//     creates aliases.
+//   - Owned exact records at or under a wildcard's domain are dropped; the
+//     wildcard answers for them with the same address.
+//   - Nothing is added at or under the domain of a wildcard this instance
+//     does not own.
+//   - A wildcard is added only once no other owned record remains under its
+//     domain, for example after a failed delete.
 func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningContainer) error {
 	desired := r.desiredHostOverrides(containers)
 	existing, err := r.gw.SearchHostOverrides(ctx)
@@ -201,12 +217,23 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 	var errs []error
 	changed := false
 	unmanaged := map[string]bool{}
+	var unmanagedWildcards []string
 	for _, h := range existing {
 		if !r.owns(h.Description) {
 			unmanaged[strings.ToLower(h.FQDN())] = true
+			if h.Hostname == "*" {
+				unmanagedWildcards = append(unmanagedWildcards, strings.ToLower(h.Domain))
+			}
+		}
+		for _, a := range h.Aliases {
+			unmanaged[strings.ToLower(a.FQDN())] = true
 		}
 	}
-	r.dropShadowingWildcards(desired, unmanaged)
+	r.planWildcards(desired, unmanaged, unmanagedWildcards)
+
+	// remaining holds the names of owned records still in OPNsense after the
+	// deletes below.
+	remaining := map[string]bool{}
 	for _, h := range existing {
 		if !r.owns(h.Description) {
 			continue
@@ -214,10 +241,19 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 		key := hostOverrideKey(h)
 		if _, want := desired[key]; want {
 			delete(desired, key) // present; any duplicate row is deleted on a later iteration
+			remaining[strings.ToLower(h.FQDN())] = true
+			continue
+		}
+		if len(h.Aliases) > 0 {
+			// OPNsense deletes a host's aliases with it, and the aliases are not ours.
+			r.log.Warn("host override has aliases not managed by this instance; leaving it alone",
+				zap.String("fqdn", h.FQDN()), zap.String("uuid", h.UUID))
+			remaining[strings.ToLower(h.FQDN())] = true
 			continue
 		}
 		if err := r.gw.DelHostOverride(ctx, h.UUID); err != nil {
 			errs = append(errs, err)
+			remaining[strings.ToLower(h.FQDN())] = true
 			continue
 		}
 		changed = true
@@ -230,6 +266,13 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 			r.log.Warn("host override exists but is not managed by this instance; leaving it alone",
 				zap.String("fqdn", h.FQDN()))
 			continue
+		}
+		if h.Hostname == "*" {
+			if blocker := firstWithin(remaining, strings.ToLower(h.Domain), strings.ToLower(h.FQDN())); blocker != "" {
+				r.log.Warn("an owned host override under the wildcard's domain is still present; adding the wildcard on a later pass",
+					zap.String("fqdn", h.FQDN()), zap.String("blocking", blocker))
+				continue
+			}
 		}
 		uuid, err := r.gw.AddHostOverride(ctx, h)
 		if err != nil {
@@ -248,25 +291,63 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 	return errors.Join(errs...)
 }
 
-// dropShadowingWildcards removes each wildcard override whose domain holds a
-// record we do not own. OPNsense answers a wildcard host override with an
-// Unbound redirect zone for its whole domain, which would hide that record.
-// An owned wildcard that is dropped here is deleted by the caller.
-func (r *Reconciler) dropShadowingWildcards(desired map[string]opnsense.HostOverride, unmanaged map[string]bool) {
-	for key, h := range desired {
+// planWildcards applies the wildcard rules of reconcileDNS to desired. An owned
+// record removed from desired here is deleted by the caller.
+func (r *Reconciler) planWildcards(desired map[string]opnsense.HostOverride, unmanaged map[string]bool, unmanagedWildcards []string) {
+	var wildcards []string
+	for _, key := range sortedKeys(desired) {
+		h := desired[key]
 		if h.Hostname != "*" {
 			continue
 		}
 		domain := strings.ToLower(h.Domain)
-		for fqdn := range unmanaged {
-			if fqdn == domain || strings.HasSuffix(fqdn, "."+domain) {
-				r.log.Warn("wildcard would hide a host override not managed by this instance; leaving the wildcard out",
-					zap.String("fqdn", h.FQDN()), zap.String("hidden", fqdn))
+		if hidden := firstWithin(unmanaged, domain, ""); hidden != "" {
+			r.log.Warn("wildcard would hide a name not managed by this instance; leaving the wildcard out",
+				zap.String("fqdn", h.FQDN()), zap.String("hidden", hidden))
+			delete(desired, key)
+			continue
+		}
+		wildcards = append(wildcards, domain)
+	}
+	for _, key := range sortedKeys(desired) {
+		h := desired[key]
+		fqdn := strings.ToLower(h.FQDN())
+		for _, domain := range wildcards {
+			if fqdn != "*."+domain && within(fqdn, domain) {
+				delete(desired, key) // answered by the wildcard
+				break
+			}
+		}
+		for _, domain := range unmanagedWildcards {
+			if within(fqdn, domain) {
+				r.log.Warn("name is under a wildcard not managed by this instance; leaving it out",
+					zap.String("fqdn", h.FQDN()), zap.String("wildcard", "*."+domain))
 				delete(desired, key)
 				break
 			}
 		}
 	}
+}
+
+// within reports whether fqdn is domain or a name under it.
+func within(fqdn, domain string) bool {
+	return fqdn == domain || strings.HasSuffix(fqdn, "."+domain)
+}
+
+// firstWithin returns the first name in names, in sorted order, that is at or
+// under domain, other than except. It returns "" when there is none.
+func firstWithin(names map[string]bool, domain, except string) string {
+	var found []string
+	for n := range names {
+		if n != except && within(n, domain) {
+			found = append(found, n)
+		}
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	sort.Strings(found)
+	return found[0]
 }
 
 func natKey(n opnsense.NATRule) string {
