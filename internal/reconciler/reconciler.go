@@ -204,6 +204,11 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 	for _, h := range existing {
 		if !r.owns(h.Description) {
 			unmanaged[strings.ToLower(h.FQDN())] = true
+		}
+	}
+	r.dropShadowingWildcards(desired, unmanaged)
+	for _, h := range existing {
+		if !r.owns(h.Description) {
 			continue
 		}
 		key := hostOverrideKey(h)
@@ -241,6 +246,27 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// dropShadowingWildcards removes each wildcard override whose domain holds a
+// record we do not own. OPNsense answers a wildcard host override with an
+// Unbound redirect zone for its whole domain, which would hide that record.
+// An owned wildcard that is dropped here is deleted by the caller.
+func (r *Reconciler) dropShadowingWildcards(desired map[string]opnsense.HostOverride, unmanaged map[string]bool) {
+	for key, h := range desired {
+		if h.Hostname != "*" {
+			continue
+		}
+		domain := strings.ToLower(h.Domain)
+		for fqdn := range unmanaged {
+			if fqdn == domain || strings.HasSuffix(fqdn, "."+domain) {
+				r.log.Warn("wildcard would hide a host override not managed by this instance; leaving the wildcard out",
+					zap.String("fqdn", h.FQDN()), zap.String("hidden", fqdn))
+				delete(desired, key)
+				break
+			}
+		}
+	}
 }
 
 func natKey(n opnsense.NATRule) string {

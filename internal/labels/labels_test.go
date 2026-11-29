@@ -25,6 +25,10 @@ func TestHostnames(t *testing.T) {
 			[]string{"a.home.arpa", "b.home.arpa"}},
 		{"skips unusable addresses", map[string]string{"caddy": "*.home.arpa :80 localhost 10.0.0.5 {$HOST} (snippet) app."}, "caddy",
 			[]string{}},
+		{"wildcard", map[string]string{"caddy": "*.ws.home.arpa"}, "caddy", []string{"*.ws.home.arpa"}},
+		{"wildcard with scheme and port", map[string]string{"caddy": "https://*.WS.home.arpa:8443"}, "caddy", []string{"*.ws.home.arpa"}},
+		{"wildcard over a short domain is skipped", map[string]string{"caddy": "*.home.arpa *.lan"}, "caddy", []string{}},
+		{"wildcard must be the whole first label", map[string]string{"caddy": "a*.ws.home.arpa *a.ws.home.arpa a.*.home.arpa *.*.home.arpa *.*.ws.home.arpa"}, "caddy", []string{}},
 		{"dedupes", map[string]string{"caddy_0": "a.home.arpa", "caddy_1": "a.home.arpa"}, "caddy", []string{"a.home.arpa"}},
 		{"custom prefix", map[string]string{"proxy": "a.home.arpa", "caddy": "b.home.arpa"}, "proxy", []string{"a.home.arpa"}},
 		{"prefix is not a substring match", map[string]string{"caddyx": "a.home.arpa"}, "caddy", []string{}},
@@ -51,6 +55,7 @@ func TestSplitFQDN(t *testing.T) {
 		{"app", "", "", false},
 		{".lan", "", "", false},
 		{"app.", "", "", false},
+		{"*.ws.home.arpa", "*", "ws.home.arpa", true},
 	}
 	for _, tt := range tests {
 		h, d, ok := SplitFQDN(tt.in)

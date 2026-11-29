@@ -275,3 +275,55 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestWildcardSiteCreatesWildcardOverride(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{
+		"caddy_0": "t3.ws.home.arpa",
+		"caddy_1": "*.ws.home.arpa",
+	}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10", "t3.ws.home.arpa=192.168.1.10"})
+
+	e.local.set()
+	e.reconcile(t)
+	equal(t, e.fqdns(), nil)
+}
+
+func TestWildcardLeftOutWhenItWouldHideUnmanagedRecord(t *testing.T) {
+	for _, hidden := range []opnsensetest.HostOverride{
+		{Enabled: "1", Hostname: "nas", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"},
+		{Enabled: "1", Hostname: "a", Domain: "b.ws.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"},
+		{Enabled: "1", Hostname: "", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"},
+		{Enabled: "1", Hostname: "nas", Domain: "WS.home.arpa", RR: "A", Server: "192.168.1.99", Description: "[homelab-ingress-manager:other] x"},
+	} {
+		t.Run(hidden.Hostname+"."+hidden.Domain+" "+hidden.Description, func(t *testing.T) {
+			e := setup(t, Config{})
+			e.srv.SeedHostOverride(hidden)
+			e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.ws.home.arpa"}))
+			e.reconcile(t)
+			want := []string{hidden.Hostname + "." + hidden.Domain + "=192.168.1.99", "t3.ws.home.arpa=192.168.1.10"}
+			sort.Strings(want)
+			equal(t, e.fqdns(), want)
+		})
+	}
+
+	t.Run("a sibling domain is not hidden", func(t *testing.T) {
+		e := setup(t, Config{})
+		e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "xws.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+		e.local.set(ctr("ws", map[string]string{"caddy": "*.ws.home.arpa"}))
+		e.reconcile(t)
+		equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10", "nas.xws.home.arpa=192.168.1.99"})
+	})
+}
+
+func TestOwnedWildcardRemovedWhenUnmanagedRecordAppears(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.ws.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10"})
+
+	e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "nas", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"nas.ws.home.arpa=192.168.1.99"})
+}

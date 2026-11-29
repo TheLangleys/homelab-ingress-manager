@@ -94,10 +94,25 @@ labels:
 ```
 
 Addresses are split into host and domain at the first dot (`app` +
-`home.arpa`). These addresses are skipped: wildcards (`*.home.arpa`), IP
-addresses, bare ports (`:80`), names without a dot (`localhost`),
-placeholders (`{$HOST}`) and snippets (`(name)`). A scheme, port or path is
-ignored (`https://app.home.arpa:8443` gives `app.home.arpa`).
+`home.arpa`). These addresses are skipped: IP addresses, bare ports (`:80`),
+names without a dot (`localhost`), placeholders (`{$HOST}`) and snippets
+(`(name)`). A scheme, port or path is ignored (`https://app.home.arpa:8443`
+gives `app.home.arpa`).
+
+A wildcard site such as `*.ws.home.arpa` becomes a wildcard override: host
+`*`, domain `ws.home.arpa`. OPNsense serves it as an Unbound redirect zone, so
+`ws.home.arpa` and every name under it resolve to `INGRESS_DNS_TARGET`. Other
+overrides under that domain no longer answer. Two rules keep that from
+reaching records this instance does not own:
+
+- The domain under the wildcard needs at least three labels. `*.home.arpa` and
+  `*.lan` are skipped, because they would capture a whole domain.
+- The wildcard is left out, and removed if it already exists, while an
+  override this instance does not own sits at or under its domain. The
+  reconciler logs a warning naming the override it would hide.
+
+A wildcard site usually needs `tls.on_demand` as well, because Caddy cannot
+get a certificate for every name ahead of time.
 
 | Label | Description |
 | --- | --- |

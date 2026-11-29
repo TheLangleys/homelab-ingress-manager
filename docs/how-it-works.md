@@ -48,7 +48,9 @@ Only records tagged by this instance are deleted or replaced. Before adding,
 the reconciler checks what is already in OPNsense:
 
 - **DNS:** if an untagged override, or another instance's override, already
-  exists for the same name, it logs a warning and skips the name.
+  exists for the same name, it logs a warning and skips the name. A wildcard
+  is also skipped, and an existing one removed, while such an override sits
+  at or under its domain, because the wildcard would hide it.
 - **NAT:** if any other rule already forwards the same interface, protocol
   and WAN port, it logs a warning and skips the rule.
 
