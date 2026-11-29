@@ -756,3 +756,67 @@ func TestSkippedReloadRunsOnALaterPassWithoutChanges(t *testing.T) {
 		t.Fatalf("expected no further reload, got %d reloads", n)
 	}
 }
+
+func TestNoReverseDNSWildcard(t *testing.T) {
+	e := setup(t, Config{})
+	// OPNsense adds the PTR 10.1.168.192.in-addr.arpa for this record. A
+	// wildcard over it would stop Unbound from starting.
+	e.local.set(ctr("app", map[string]string{"caddy_0": "plain.other.home.arpa", "caddy_1": "*.1.168.192.in-addr.arpa", "caddy_2": "*.8.b.d.0.1.0.0.2.ip6.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"plain.other.home.arpa=192.168.1.10"})
+}
+
+func TestFailedParentWildcardAddKeepsChildWildcardAnswers(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.child.ws.home.arpa"}))
+	e.reconcile(t)
+
+	// The parent wildcard replaces the child, which is deleted, but adding the
+	// parent fails. Unbound must keep answering under the child.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "*.child.ws.home.arpa", "caddy_1": "*.ws.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+	equal(t, e.fqdns(), nil)
+	if n := reloads(e.srv); n != 1 {
+		t.Fatalf("expected no reload after the failed add, got %d reloads", n)
+	}
+	lastReloadAnswers(t, e.srv, "api.child.ws.home.arpa")
+
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "api.child.ws.home.arpa", "t3.ws.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestNameWantedWhileReloadIsHeldKeepsItsAnswer(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.ws.home.arpa"}))
+	e.reconcile(t)
+
+	// The wildcard label goes and adding t3 fails, so the reload is held.
+	e.local.set(ctr("ws", map[string]string{"caddy": "t3.ws.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+
+	// A container now wants aaa, which the wildcard Unbound still serves
+	// answers. Adding aaa fails; t3 and an unrelated record are added.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "aaa.ws.home.arpa"}))
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+	if n := reloads(e.srv); n != 1 {
+		t.Fatalf("expected no reload while aaa would be lost, got %d reloads", n)
+	}
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "aaa.ws.home.arpa")
+
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"aaa.ws.home.arpa=192.168.1.10", "app.other.home.arpa=192.168.1.10", "t3.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "aaa.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}

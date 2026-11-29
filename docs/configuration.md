@@ -113,12 +113,17 @@ zone, so the wildcard must be the only record under its domain:
 - The wildcard is left out, and removed if it already exists, while a host
   override or alias this instance does not own sits at or under its domain,
   enabled or not. The reconciler logs a warning naming it. The container's
-  other names then get their own records again.
+  other names then get their own records again. An existing wildcard with an
+  alias attached to it is not removed, because the alias would go with it;
+  see records added by hand below.
 - No record is added at or under the domain of a wildcard this instance does
   not own. That includes a wildcard alias: an alias with host `*`, or with a
   blank or `0` host on a wildcard override. OPNsense treats an alias host or
   domain of `0` as blank. Only A and AAAA overrides make wildcards; a TXT or
   MX override with host `*` is an ordinary record named `*`.
+- No wildcard is made under `in-addr.arpa` or `ip6.arpa`. OPNsense adds a
+  reverse (PTR) record there for every A and AAAA override, and one inside a
+  wildcard's domain would stop Unbound from starting.
 - Unbound is not reconfigured while its records would break it, or while they
   would stop answering a name it answers now that a container still wants.
   Switching between a wildcard and exact records deletes before it adds, so
@@ -149,7 +154,11 @@ break the wildcard or be hidden by it:
 - **Records added by hand later.** Adding a host override or alias under
   the domain in OPNsense while the wildcard exists stops Unbound when you
   apply it, and DNS fails for the whole network. The reconciler cannot
-  prevent this. Its next pass removes the wildcard and reloads Unbound.
+  prevent this. Its next pass removes the wildcard and reloads Unbound,
+  unless you added an alias to the wildcard override itself: deleting the
+  wildcard would delete your alias with it, so the reconciler leaves both
+  and holds back reloads. Remove the alias, or move it to another host
+  override, before you apply again.
 
 #### Known limits of wildcard overrides
 
@@ -160,8 +169,10 @@ unanswered:
   view before a reload, and one instance's reload applies changes another is
   holding back. Use wildcard sites with one instance per OPNsense.
 - **A lost response.** When OPNsense saves a change but the reply never
-  arrives, the reconciler treats the change as not made, and may reload
-  without the record it meant to replace.
+  arrives, the reconciler treats the change as not made. It may reload
+  without the record it meant to replace. Or the saved change stays
+  unloaded, because later passes find OPNsense already as wanted and do not
+  reload, until another change or a manual apply in OPNsense loads it.
 - **A restart.** A reload that was held back or failed is forgotten. After a
   restart, the next change reconfigures Unbound with whatever OPNsense holds,
   as long as Unbound would load it, even if that drops a name.
