@@ -449,3 +449,24 @@ func TestOwnedWildcardRemovedWhenUnmanagedRecordAppears(t *testing.T) {
 	equal(t, e.fqdns(), []string{"nas.ws.home.arpa=192.168.1.99", "t3.ws.home.arpa=192.168.1.10"})
 	unboundLoads(t, e.srv)
 }
+
+func TestRecordsWaitForFailedWildcardDelete(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.ws.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10"})
+
+	// The wildcard label goes, but deleting the wildcard fails: t3 must not be
+	// added under it, or the reconfigure at the end of the pass stops Unbound.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/del_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed delete to be reported")
+	}
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10"})
+	unboundLoads(t, e.srv)
+
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"t3.ws.home.arpa=192.168.1.10"})
+	unboundLoads(t, e.srv)
+}

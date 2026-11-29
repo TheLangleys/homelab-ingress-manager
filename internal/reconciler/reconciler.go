@@ -206,7 +206,9 @@ func (r *Reconciler) desiredHostOverrides(containers []runningContainer) map[str
 //   - Nothing is added at or under the domain of a wildcard this instance
 //     does not own.
 //   - A wildcard is added only once no other owned record remains under its
-//     domain, for example after a failed delete.
+//     domain, and a record only once no owned wildcard over it remains, for
+//     example after a failed delete. The pass still reconfigures Unbound, so
+//     each add must leave a configuration it will load.
 func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningContainer) error {
 	desired := r.desiredHostOverrides(containers)
 	existing, err := r.gw.SearchHostOverrides(ctx)
@@ -265,6 +267,11 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 		if unmanaged[strings.ToLower(h.FQDN())] {
 			r.log.Warn("host override exists but is not managed by this instance; leaving it alone",
 				zap.String("fqdn", h.FQDN()))
+			continue
+		}
+		if wildcard := coveringWildcard(remaining, strings.ToLower(h.FQDN())); wildcard != "" {
+			r.log.Warn("an owned wildcard over this name is still present; adding the name on a later pass",
+				zap.String("fqdn", h.FQDN()), zap.String("wildcard", wildcard))
 			continue
 		}
 		if h.Hostname == "*" {
@@ -332,6 +339,23 @@ func (r *Reconciler) planWildcards(desired map[string]opnsense.HostOverride, unm
 // within reports whether fqdn is domain or a name under it.
 func within(fqdn, domain string) bool {
 	return fqdn == domain || strings.HasSuffix(fqdn, "."+domain)
+}
+
+// coveringWildcard returns the wildcard in names, such as "*.ws.home.arpa",
+// whose domain holds fqdn, other than fqdn itself. It returns "" when there
+// is none.
+func coveringWildcard(names map[string]bool, fqdn string) string {
+	var found []string
+	for n := range names {
+		if domain, ok := strings.CutPrefix(n, "*."); ok && n != fqdn && within(fqdn, domain) {
+			found = append(found, n)
+		}
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	sort.Strings(found)
+	return found[0]
 }
 
 // firstWithin returns the first name in names, in sorted order, that is at or
