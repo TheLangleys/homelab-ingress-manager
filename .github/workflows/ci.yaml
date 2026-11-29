@@ -16,10 +16,10 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: wyrd-company/intentional@0.1.6
+      - uses: wyrd-company/intentional@0.5.0
         with:
           command: check
-          intentional-version: 0.1.6
+          intentional-version: 0.5.0
 
   test:
     runs-on: ubuntu-latest
