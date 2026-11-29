@@ -122,3 +122,25 @@ func TestPortForwardsInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestHostnamesSkipsNamesTooLongForDNS(t *testing.T) {
+	label63 := strings.Repeat("a", 63)
+	// 3 labels of 63 plus "ws.home.arpa" make 204; "*." and one more 46-char
+	// label bring the wildcard to 253, the most DNS allows.
+	longest := "*." + strings.Repeat("b", 46) + "." + label63 + "." + label63 + "." + label63 + ".ws.home.arpa"
+	tooLong := "*.c" + longest[1:]
+	got := Hostnames(map[string]string{
+		"caddy_0": label63 + ".home.arpa",
+		"caddy_1": "a" + label63 + ".home.arpa",
+		"caddy_2": longest,
+		"caddy_3": tooLong,
+		"caddy_4": "a.." + "home.arpa",
+	}, "caddy")
+	want := []string{longest, label63 + ".home.arpa"}
+	if len(longest) != 253 || len(tooLong) != 255 {
+		t.Fatalf("test names have lengths %d and %d", len(longest), len(tooLong))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Hostnames() = %#v, want %#v", got, want)
+	}
+}

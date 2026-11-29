@@ -49,7 +49,7 @@ func Hostnames(labels map[string]string, prefix string) []string {
 			continue
 		}
 		for _, addr := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
-			if host := hostFromAddress(addr); host != "" {
+			if host := hostFromAddress(addr); host != "" && validDNSName(host) {
 				seen[host] = true
 			}
 		}
@@ -60,6 +60,21 @@ func Hostnames(labels map[string]string, prefix string) []string {
 	}
 	sort.Strings(hosts)
 	return hosts
+}
+
+// validDNSName reports whether name fits DNS limits: at most 253
+// characters, in labels of 1 to 63. Unbound refuses to start with a record
+// whose name is longer.
+func validDNSName(name string) bool {
+	if len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+	}
+	return true
 }
 
 // hostFromAddress extracts a DNS name from a Caddy site address such as

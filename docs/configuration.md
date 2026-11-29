@@ -142,7 +142,10 @@ break the wildcard or be hidden by it:
   domain set in System > Settings > General, such as `localhost.<domain>`,
   even with DHCP registration off. A wildcard on that domain itself stops
   Unbound from starting. A router domain below the wildcard's domain is its
-  own local zone and keeps answering.
+  own local zone: it keeps answering its own records, but the wildcard no
+  longer answers names under it. A site such as `t3.<router domain>` gets no
+  answer once a wildcard over it replaces its record. Keep the router's
+  domain outside every wildcard's domain.
 - **DHCP registration.** Registered DHCP leases and static mappings become
   records in Unbound. One at or under the wildcard's domain stops Unbound
   from starting. Don't use the domain, or a name under it, as a DHCP domain.
