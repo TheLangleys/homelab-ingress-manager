@@ -77,9 +77,14 @@ func loadSettings(getenv func(string) string, flags flagValues) (Settings, error
 	if s.OPNsense.APIKey == "" || s.OPNsense.APISecret == "" {
 		return s, fmt.Errorf("OPNSENSE_API_KEY and OPNSENSE_API_SECRET are required when OPNSENSE_URL is set")
 	}
-	for key, ip := range map[string]string{"INGRESS_HOST_IP": s.HostIP, "INGRESS_DNS_TARGET": s.Reconciler.DNSTarget} {
-		if ip != "" && net.ParseIP(ip) == nil {
-			return s, fmt.Errorf("%s: %q is not an IP address", key, ip)
+	// INGRESS_DNS_TARGET defaults to INGRESS_HOST_IP, so check the host IP first
+	// to name the setting that was actually wrong.
+	for _, v := range []struct{ key, ip string }{
+		{"INGRESS_HOST_IP", s.HostIP},
+		{"INGRESS_DNS_TARGET", s.Reconciler.DNSTarget},
+	} {
+		if v.ip != "" && net.ParseIP(v.ip) == nil {
+			return s, fmt.Errorf("%s: %q is not an IP address", v.key, v.ip)
 		}
 	}
 	if v := getenv("OPNSENSE_INSECURE_SKIP_VERIFY"); v != "" {
