@@ -1026,3 +1026,20 @@ func TestRecordOfOtherTypeAtDomainDoesNotHideWildcard(t *testing.T) {
 	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa")
 	unboundLoads(t, e.srv)
 }
+
+func TestAnswersFromClosestZone(t *testing.T) {
+	n := newDNSNames([]opnsense.HostOverride{
+		{Enabled: "1", Hostname: "*", Domain: "ws.home.arpa", RR: "A", Server: "192.0.2.1"},
+		{Enabled: "1", Hostname: "*", Domain: "sub.ws.home.arpa", RR: "AAAA", Server: "2001:db8::1"},
+	})
+	for k, want := range map[string]bool{
+		"t3.ws.home.arpa A":       true,
+		"x.sub.ws.home.arpa A":    false, // the inner zone answers AAAA only
+		"x.sub.ws.home.arpa AAAA": true,
+		"t3.ws.home.arpa AAAA":    false,
+	} {
+		if got := n.answers(k); got != want {
+			t.Errorf("answers(%q) = %v, want %v", k, got, want)
+		}
+	}
+}

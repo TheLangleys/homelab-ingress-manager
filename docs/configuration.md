@@ -108,8 +108,8 @@ domain (a record at the domain itself is accepted), so the wildcard must be the 
 
 - The domain under the wildcard needs at least three labels. `*.home.arpa` and
   `*.lan` are skipped, because they would capture a whole domain.
-- The container's other names under that domain, such as `t3.ws.home.arpa`,
-  get no record of their own. The wildcard answers for them with the same
+- Other names under that domain, from any container, such as
+  `t3.ws.home.arpa`, get no record of their own. The wildcard answers for them with the same
   address. They get their records back if the wildcard label goes.
 - The wildcard is left out, and removed if it already exists, while a host
   override or alias this instance does not own sits under its domain, or at
@@ -119,12 +119,15 @@ domain (a record at the domain itself is accepted), so the wildcard must be the 
   other names then get their own records again. An existing wildcard with an
   alias attached to it is not removed, because the alias would go with it;
   see records added by hand below.
-- No record is added under the domain of a wildcard this instance does not
-  own, or at the domain with that wildcard's record type. An A wildcard can
-  sit beside a hand-made AAAA wildcard at the same domain. That includes a wildcard alias: an alias with host `*`, or with a
-  blank or `0` host on a wildcard override. OPNsense treats an alias host or
-  domain of `0` as blank. Only A and AAAA overrides make wildcards; a TXT or
-  MX override with host `*` is an ordinary record named `*`.
+- No record is added under the domain of an enabled wildcard this instance
+  does not own, or at the domain with that wildcard's record type. An A
+  wildcard can sit beside a hand-made AAAA wildcard at the same domain. That
+  includes a wildcard alias: an alias with host `*`, or with a blank or `0`
+  host on a wildcard override. A disabled wildcard, or an alias that is
+  disabled or on a disabled host, is ignored here, because OPNsense does not
+  serve it. OPNsense treats an alias host or domain of `0` as blank. Only A
+  and AAAA overrides make wildcards; a TXT or MX override with host `*` is an
+  ordinary record named `*`.
 - No wildcard is made under `in-addr.arpa` or `ip6.arpa`. OPNsense adds a
   reverse (PTR) record there for every A and AAAA override, and one inside a
   wildcard's domain would stop Unbound from starting.
@@ -202,8 +205,9 @@ unanswered:
   in OPNsense, and OPNsense rebuilds Unbound's configuration from them at
   boot, on a WAN address change, and on any apply of Unbound settings.
   Unbound then serves the gap, or refuses a conflicting set.
-- **A disabled record by hand.** A disabled host override at a name the
-  container wants keeps the reconciler from adding its record. When the
+- **A disabled record by hand.** A disabled host override or alias, or an
+  alias of a disabled host override, at a name the container wants keeps the
+  reconciler from adding its record. When the
   wildcard answered that name, every reload is held back, with an error
   naming it, until the disabled record is removed.
 
