@@ -35,6 +35,17 @@ type HostOverride struct {
 	Description string `json:"description"`
 }
 
+// HostAlias is a stored alias of a host override. Blank Hostname or Domain
+// fall back to the host's, as in OPNsense.
+type HostAlias struct {
+	UUID        string `json:"uuid"`
+	Host        string `json:"-"`
+	Enabled     string `json:"enabled"`
+	Hostname    string `json:"hostname"`
+	Domain      string `json:"domain"`
+	Description string `json:"description"`
+}
+
 // NATRule is a stored destination NAT rule.
 type NATRule struct {
 	UUID               string
@@ -52,16 +63,27 @@ type NATRule struct {
 	Description        string
 }
 
+// Snapshot is the host overrides and aliases Unbound was reconfigured with.
+type Snapshot struct {
+	Hosts   []HostOverride
+	Aliases []HostAlias
+}
+
 // Server is a fake OPNsense instance.
 type Server struct {
 	*httptest.Server
 
-	mu    sync.Mutex
-	seq   int
-	hosts []HostOverride
-	rules []NATRule
-	calls map[string]int
-	fail  map[string]int
+	mu      sync.Mutex
+	seq     int
+	hosts   []HostOverride
+	aliases []HostAlias
+	rules   []NATRule
+	reloads []Snapshot
+	// failedReloads is how many Unbound reconfigures still answer HTTP 200
+	// with status "failed".
+	failedReloads int
+	calls         map[string]int
+	fail          map[string]int
 }
 
 // New starts a fake server that is closed when the test ends.
@@ -72,7 +94,7 @@ func New(t testing.TB) *Server {
 	mux.HandleFunc("/api/unbound/settings/search_host_override", s.searchHosts)
 	mux.HandleFunc("/api/unbound/settings/add_host_override", s.addHost)
 	mux.HandleFunc("/api/unbound/settings/del_host_override/{uuid}", s.delHost)
-	mux.HandleFunc("/api/unbound/service/reconfigure", s.status)
+	mux.HandleFunc("/api/unbound/service/reconfigure", s.reconfigureUnbound)
 	mux.HandleFunc("/api/firewall/d_nat/search_rule", s.searchRules)
 	mux.HandleFunc("/api/firewall/d_nat/add_rule", s.addRule)
 	mux.HandleFunc("/api/firewall/d_nat/del_rule/{uuid}", s.delRule)
@@ -89,6 +111,39 @@ func (s *Server) SeedHostOverride(h HostOverride) string {
 	h.UUID = s.nextUUID()
 	s.hosts = append(s.hosts, h)
 	return h.UUID
+}
+
+// SeedHostAlias stores a as an alias of the host with UUID host, as if it had
+// been created through the UI, and returns its UUID.
+func (s *Server) SeedHostAlias(host string, a HostAlias) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a.UUID = s.nextUUID()
+	a.Host = host
+	s.aliases = append(s.aliases, a)
+	return a.UUID
+}
+
+// FailReloadStatus makes the next n Unbound reconfigures answer HTTP 200 with
+// status "failed", as OPNsense does when the service action fails.
+func (s *Server) FailReloadStatus(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failedReloads = n
+}
+
+// Reloads returns what each successful Unbound reconfigure applied, oldest first.
+func (s *Server) Reloads() []Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Snapshot(nil), s.reloads...)
+}
+
+// HostAliases returns a copy of the stored host aliases.
+func (s *Server) HostAliases() []HostAlias {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]HostAlias(nil), s.aliases...)
 }
 
 // SeedNATRule stores r as if it had been created through the UI and returns its UUID.
@@ -181,8 +236,52 @@ func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
+func (s *Server) reconfigureUnbound(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.failedReloads > 0 {
+		s.failedReloads--
+		s.mu.Unlock()
+		writeJSON(w, map[string]string{"status": "failed", "status_msg": "Unbound failed to start"})
+		return
+	}
+	s.reloads = append(s.reloads, Snapshot{
+		Hosts:   append([]HostOverride(nil), s.hosts...),
+		Aliases: append([]HostAlias(nil), s.aliases...),
+	})
+	s.mu.Unlock()
+	s.status(w, r)
+}
+
+// searchHosts mirrors OPNsense's searchHostOverrideAction: each alias is a
+// "_children" row that copies its host and overrides enabled, hostname,
+// domain and description with the alias's own, possibly blank, values.
 func (s *Server) searchHosts(w http.ResponseWriter, _ *http.Request) {
-	search(w, s.HostOverrides())
+	hosts, aliases := s.HostOverrides(), s.HostAliases()
+	rows := make([]map[string]any, 0, len(hosts))
+	for _, h := range hosts {
+		row := map[string]any{
+			"uuid": h.UUID, "enabled": h.Enabled, "hostname": h.Hostname, "domain": h.Domain,
+			"rr": h.RR, "server": h.Server, "description": h.Description, "isAlias": false,
+		}
+		var children []map[string]any
+		for _, a := range aliases {
+			if a.Host != h.UUID {
+				continue
+			}
+			child := map[string]any{}
+			for k, v := range row {
+				child[k] = v
+			}
+			child["uuid"], child["isAlias"] = a.UUID, true
+			child["enabled"], child["hostname"], child["domain"], child["description"] = a.Enabled, a.Hostname, a.Domain, a.Description
+			children = append(children, child)
+		}
+		if children != nil {
+			row["_children"] = children
+		}
+		rows = append(rows, row)
+	}
+	search(w, rows)
 }
 
 var (
@@ -229,6 +328,14 @@ func (s *Server) delHost(w http.ResponseWriter, r *http.Request) {
 	for i, h := range s.hosts {
 		if h.UUID == uuid {
 			s.hosts = append(s.hosts[:i], s.hosts[i+1:]...)
+			// Like OPNsense, deleting a host deletes its aliases.
+			kept := s.aliases[:0]
+			for _, a := range s.aliases {
+				if a.Host != uuid {
+					kept = append(kept, a)
+				}
+			}
+			s.aliases = kept
 			writeJSON(w, map[string]string{"result": "deleted"})
 			return
 		}

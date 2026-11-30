@@ -94,10 +94,145 @@ labels:
 ```
 
 Addresses are split into host and domain at the first dot (`app` +
-`home.arpa`). These addresses are skipped: wildcards (`*.home.arpa`), IP
-addresses, bare ports (`:80`), names without a dot (`localhost`),
-placeholders (`{$HOST}`) and snippets (`(name)`). A scheme, port or path is
-ignored (`https://app.home.arpa:8443` gives `app.home.arpa`).
+`home.arpa`). These addresses are skipped: IP addresses, bare ports (`:80`),
+names without a dot (`localhost`), placeholders (`{$HOST}`), snippets
+(`(name)`), and names longer than DNS allows (over 253 characters, or a part
+over 63). No log line says one was skipped. A scheme, port or path is ignored (`https://app.home.arpa:8443`
+gives `app.home.arpa`).
+
+A wildcard site such as `*.ws.home.arpa` becomes a wildcard override: host
+`*`, domain `ws.home.arpa`. OPNsense serves it as an Unbound redirect zone, so
+`ws.home.arpa` and every name under it resolve to `INGRESS_DNS_TARGET`.
+Unbound answers each name from its closest redirect zone, the most specific
+wildcard domain at or above it. It refuses to start when a record sits under
+the domain of its closest zone. A record at the domain itself, the top of the
+zone, is accepted, and so is a wildcard nested inside another. So the
+reconciler keeps each wildcard's zone free of other records:
+
+- The domain under the wildcard needs at least three labels. `*.home.arpa` and
+  `*.lan` are skipped, because they would capture a whole domain.
+- Other names in the wildcard's zone, from any container, such as
+  `t3.ws.home.arpa`, get no record of their own. The wildcard answers for
+  them with the same address. They get their records back if the wildcard
+  label goes. A name at the top of a nested wildcard of the other type, such
+  as `sub.ws.home.arpa` beside a hand-made `*.sub.ws.home.arpa` AAAA
+  override, is in that zone instead and keeps its record.
+- The wildcard is left out, and removed if it already exists, while a host
+  override or alias this instance does not own, enabled or not, would be in
+  its zone: under its domain and not inside an enabled nested wildcard that
+  stays there, or at the domain itself with the wildcard's record type. A
+  nested wildcard of this instance's that is itself left out protects
+  nothing. A wildcard this instance
+  does not own below the domain, or one of the other address type at it, is
+  left alone: Unbound answers each from its own zone. The reconciler logs a
+  warning naming it. The container's
+  other names then get their own records again. An existing wildcard with an
+  alias attached to it is not removed, because the alias would go with it;
+  see records added by hand below.
+- No record is added inside the zone of an enabled wildcard this instance
+  does not own, when that zone is the record's closest: under the domain, or
+  at it with that wildcard's record type. An owned wildcard can nest inside
+  one this instance does not own, and an A wildcard can sit beside a
+  hand-made AAAA wildcard at the same domain. That includes a wildcard alias: an alias with host `*`, or with a blank or `0`
+  host on a wildcard override. A disabled wildcard, or an alias that is
+  disabled or on a disabled host, is ignored here, because OPNsense does not
+  serve it. OPNsense treats an alias host or domain of `0` as blank. Only A
+  and AAAA overrides make wildcards; a TXT or MX override with host `*` is an
+  ordinary record named `*`.
+- No wildcard is made under `in-addr.arpa` or `ip6.arpa`. OPNsense adds a
+  reverse (PTR) record there for every A and AAAA override, and one inside a
+  wildcard's domain would stop Unbound from starting.
+- Before writing, the reconciler works out what its writes would leave if
+  they all succeeded. OPNsense rebuilds Unbound's configuration from those
+  rows by itself, at boot or on any apply, so they must load. If Unbound
+  would refuse them, the reconciler leaves out its wildcard or record that
+  causes it. When the record inside is one it cannot remove and was at the
+  top of one of its nested wildcards, it keeps that wildcard, even after the
+  label goes. If the rows would stop answering a name a container wants and
+  Unbound answers now, it leaves the wildcard out or keeps the existing
+  record instead, as long as the rows still load. For example, a record with
+  an alias added by hand cannot be deleted to make way for a wildcard, so
+  the wildcard is left out and the container's names get their own records.
+- Unbound is not reconfigured while its records would break it, or while they
+  would stop answering a name it answers now that a container still wants.
+  Switching between a wildcard and exact records deletes before it adds, so
+  a failed add leaves such a gap. The reconciler logs an error and holds
+  back its own reload, and the next pass that completes the change
+  reconfigures it. Other changes wait for it too. A restart
+  forgets the gap, so the first change after one reconfigures Unbound with
+  whatever OPNsense holds, as long as Unbound would load it. See
+  [Known limits](#known-limits-of-wildcard-overrides).
+
+**Reserve the domain for ingress.** The reconciler sees only host overrides
+and their aliases. Unbound has other sources it cannot check, and each can
+break the wildcard or be hidden by it:
+
+- **The router's own domain.** OPNsense adds records for itself under the
+  domain set in System > Settings > General, such as `localhost.<domain>`,
+  even with DHCP registration off. A wildcard on that domain itself stops
+  Unbound from starting. A router domain below the wildcard's domain is its
+  own local zone: it keeps answering its own records, but the wildcard no
+  longer answers names under it. A site such as `t3.<router domain>` gets no
+  answer once a wildcard over it replaces its record. Keep the router's
+  domain outside every wildcard's domain.
+- **DHCP domains.** OPNsense adds `<router hostname>.<DHCP domain>` for each
+  interface with DHCP on, unless "Do not register system A/AAAA records" is
+  set, and `wpad.<DHCP domain>` with WPAD on. Registered leases and static
+  mappings become records too. Any of these under the wildcard's domain stops
+  Unbound from starting. Don't use the domain, or a name under it, as a DHCP
+  domain.
+- **Domain overrides (forwarding).** A query under the domain is answered by
+  the redirect, even when a domain override forwards a more specific name
+  elsewhere.
+- **Custom Unbound configuration.** A local zone for a more specific name
+  under the domain takes precedence over the redirect, and custom
+  `local-data` under the domain stops Unbound from starting.
+- **Records added by hand later.** Adding a host override or alias under
+  the domain in OPNsense while the wildcard exists stops Unbound when you
+  apply it, and DNS fails for the whole network. The reconciler cannot
+  prevent this. Its next pass removes the wildcard and reloads Unbound,
+  unless you added an alias to the wildcard override itself: deleting the
+  wildcard would delete your alias with it, so the reconciler leaves both
+  and holds back reloads. Remove the alias, or move it to another host
+  override, before you apply again.
+
+#### Known limits of wildcard overrides
+
+The reconciler does not handle these. Each can stop Unbound or leave a name
+unanswered:
+
+- **Several instances on one OPNsense.** Each instance checks only its own
+  view before a reload, and one instance's reload applies changes another is
+  holding back. Use wildcard sites with one instance per OPNsense.
+- **A lost response.** When OPNsense saves a change but the reply never
+  arrives, the reconciler treats the change as not made. It may reload
+  without the record it meant to replace. Or the saved change stays
+  unloaded, because later passes find OPNsense already as wanted and do not
+  reload, until another change or a manual apply in OPNsense loads it.
+- **A restart.** A reload that was held back or failed is forgotten. After a
+  restart, the next change reconfigures Unbound with whatever OPNsense holds,
+  as long as Unbound would load it, even if that drops a name.
+- **Saved but never loaded.** When no reload is pending, the reconciler
+  treats what OPNsense holds as what Unbound serves. Rows saved but never
+  loaded before then, after a restart, a lost response, or a change saved in
+  OPNsense without an apply, can hold back reloads for a name Unbound never
+  answered, or let a reload drop a name Unbound answers, until a later pass
+  completes the change.
+- **A held reload is only the reconciler's.** Held-back changes stay saved
+  in OPNsense, and OPNsense rebuilds Unbound's configuration from them at
+  boot, on a WAN address change, and on any apply of Unbound settings.
+  Unbound then serves the gap, or refuses a conflicting set.
+- **A disabled record by hand.** A disabled host override or alias, or an
+  alias of a disabled host override, at a name the container wants keeps the
+  reconciler from adding its record. When an owned wildcard answered that
+  name, the reconciler keeps the wildcard, even after its label goes, so it
+  goes on answering every name under its domain until the disabled record is
+  removed. It does not keep it when a record it cannot remove would then be
+  inside the wildcard's zone. Otherwise every reload is held back, with an
+  error naming it.
+
+A wildcard site usually needs `tls.on_demand` as well, because Caddy cannot
+get a certificate for every name ahead of time.
 
 | Label | Description |
 | --- | --- |

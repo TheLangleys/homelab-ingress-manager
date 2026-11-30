@@ -26,12 +26,19 @@ const (
 	DNSLabel = "gateway.dns"
 	// PortForwardPrefix starts every port forward label.
 	PortForwardPrefix = "gateway.portforward."
+	// MinWildcardDomainLabels is the fewest labels the domain under a wildcard
+	// site may have. OPNsense answers a wildcard host override by redirecting
+	// its whole domain, so "*.home.arpa" would capture all of home.arpa.
+	MinWildcardDomainLabels = 3
 )
 
 // Hostnames returns the DNS names served by a container, taken from its
-// caddy-docker-proxy site labels (prefix, prefix_0, prefix_1, ...). Wildcards,
-// IP addresses, placeholders, snippets and single-label names are skipped
-// because they cannot become host overrides. The result is sorted and unique.
+// caddy-docker-proxy site labels (prefix, prefix_0, prefix_1, ...). IP
+// addresses, placeholders, snippets, single-label names and names over DNS's
+// length limits (see validDNSName) are skipped because they cannot become
+// host overrides. A wildcard ("*.ws.example.internal") is
+// kept when the domain under it has at least MinWildcardDomainLabels labels;
+// a shorter one is skipped. The result is sorted and unique.
 func Hostnames(labels map[string]string, prefix string) []string {
 	if strings.EqualFold(labels[DNSLabel], "false") {
 		return nil
@@ -43,7 +50,7 @@ func Hostnames(labels map[string]string, prefix string) []string {
 			continue
 		}
 		for _, addr := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
-			if host := hostFromAddress(addr); host != "" {
+			if host := hostFromAddress(addr); host != "" && validDNSName(host) {
 				seen[host] = true
 			}
 		}
@@ -56,9 +63,40 @@ func Hostnames(labels map[string]string, prefix string) []string {
 	return hosts
 }
 
+// validDNSName reports whether name fits DNS limits: at most 253
+// characters, in labels of 1 to 63. Unbound refuses to start with a record
+// whose name is longer.
+func validDNSName(name string) bool {
+	if len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+	}
+	return true
+}
+
 // hostFromAddress extracts a DNS name from a Caddy site address such as
 // "app.home.arpa", "https://app.home.arpa:8443" or "app.home.arpa/path".
+// A wildcard address such as "*.ws.home.arpa" gives "*.ws.home.arpa" when its
+// domain is long enough (see MinWildcardDomainLabels).
 func hostFromAddress(addr string) string {
+	scheme, rest, hasScheme := strings.Cut(addr, "://")
+	if !hasScheme {
+		scheme, rest = "", addr
+	}
+	if domain, wildcard := strings.CutPrefix(rest, "*."); wildcard {
+		if hasScheme {
+			domain = scheme + "://" + domain
+		}
+		host := hostFromAddress(domain)
+		if host == "" || strings.Contains(host, "*") || strings.Count(host, ".")+1 < MinWildcardDomainLabels {
+			return ""
+		}
+		return "*." + host
+	}
 	if strings.ContainsAny(addr, "{}()*") {
 		return ""
 	}

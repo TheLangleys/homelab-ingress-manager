@@ -18,7 +18,9 @@ Neither side calls the other. Both read the same container labels.
 
 ## Reconciling
 
-The reconciler keeps no state. On each pass it:
+The reconciler keeps almost no state: only whether Unbound has host override
+changes it has not loaded yet, and while it has, a snapshot of the records
+Unbound last loaded (step 5). On each pass it:
 
 1. Lists running containers on every Docker host. If any host fails, the pass
    stops here, so an unreachable host never causes its records to be deleted.
@@ -29,6 +31,13 @@ The reconciler keeps no state. On each pass it:
 4. Deletes owned records that are not desired (stale or duplicate). Adds
    desired records that are missing.
 5. If anything changed, it reconfigures Unbound and/or reloads the firewall.
+   It does not reconfigure Unbound into records Unbound would refuse, or into
+   records that stop answering a name a container wants and Unbound answers
+   now, for example after a failed write. It reports an error and holds back
+   its reload, and a later pass reconfigures Unbound once the change is
+   complete. OPNsense can still load the held-back changes itself, and a
+   restart forgets them; see
+   [DNS host overrides](configuration.md#dns-host-overrides).
 
 Records match on their key fields: name, record type and IP for DNS;
 interface, protocol, WAN port, target and local port for NAT. Changing a label
@@ -48,7 +57,17 @@ Only records tagged by this instance are deleted or replaced. Before adding,
 the reconciler checks what is already in OPNsense:
 
 - **DNS:** if an untagged override, or another instance's override, already
-  exists for the same name, it logs a warning and skips the name.
+  exists for the same name and record type, it logs a warning and skips the
+  name. A wildcard must be the only record under its domain, because Unbound
+  will not start otherwise. So a wildcard is skipped, and an existing one
+  removed, while such an override or any alias would be in its zone (under
+  its domain, or at it with the wildcard's type),
+  or while the change would stop answering a name that works now. Nothing is added under a wildcard this
+  instance does not own, and an owned record with aliases is never deleted,
+  because OPNsense deletes its aliases with it. The rows a pass leaves must
+  load in Unbound, because OPNsense rebuilds Unbound's configuration from
+  them at boot or on any apply. See
+  [DNS host overrides](configuration.md#dns-host-overrides) for the full rules.
 - **NAT:** if any other rule already forwards the same interface, protocol
   and WAN port, it logs a warning and skips the rule.
 

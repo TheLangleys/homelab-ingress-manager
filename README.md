@@ -70,6 +70,8 @@ subcommands work too, e.g. `docker exec <container> caddy list-modules`.
 
 ```sh
 go test -race ./...                      # unit tests, uses a fake OPNsense API
+export PATH="$(scripts/fetch-unbound.sh | tail -n 1):$PATH"
+UNBOUND_REQUIRED=1 go test -race ./...   # also checks DNS rows with a real Unbound
 go run ./cmd/homelab-ingress-manager help ingress
 
 docker build -t homelab-ingress-manager:dev .
