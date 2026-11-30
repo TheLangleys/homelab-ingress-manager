@@ -66,6 +66,9 @@ var handRows = []opnsensetest.HostOverride{
 	{Enabled: "1", Hostname: "sub", Domain: "ws.home.arpa", RR: "TXT", Server: "v=hand"},
 	{Enabled: "1", Hostname: "*", Domain: "sub.lab.home.arpa", RR: "A", Server: "192.168.1.98"},
 	{Enabled: "1", Hostname: "mail", Domain: "other.home.arpa", RR: "MX", Server: ""},
+	{Enabled: "0", Hostname: "*", Domain: "sub.ws.home.arpa", RR: "A", Server: "192.168.1.98"},
+	{Enabled: "1", Hostname: "sub", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.95"},
+	{Enabled: "1", Hostname: "*", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.99"},
 }
 
 // randomAlias returns an alias of one of the shapes OPNsense allows.
@@ -98,7 +101,8 @@ func randomAlias(rng *rand.Rand, pass int) opnsensetest.HostAlias {
 // container wants that the reload before it answered, unless a documented
 // rule leaves the name out. Answers come from the real Unbound when it is on
 // PATH. Once failures stop, the reconciler must settle and the last reload
-// must answer every wanted name. HLIM_SEQUENCES sets how many sequences run.
+// must answer every wanted name. HLIM_SEQUENCES sets how many sequences run,
+// and HLIM_SEQUENCE_OFFSET the first seed.
 func TestRandomSequences(t *testing.T) {
 	n := 150
 	if v, err := strconv.Atoi(os.Getenv("HLIM_SEQUENCES")); err == nil {
@@ -107,8 +111,9 @@ func TestRandomSequences(t *testing.T) {
 	if testing.Short() {
 		n = 20
 	}
+	off, _ := strconv.Atoi(os.Getenv("HLIM_SEQUENCE_OFFSET"))
 	u := unboundtest.Available(t)
-	for seed := range n {
+	for seed := off; seed < off+n; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			runSequence(t, rand.New(rand.NewPCG(uint64(seed), 7)), u)
 		})
@@ -231,6 +236,7 @@ func runSequence(t *testing.T, rng *rand.Rand, u *unboundtest.Unbound) {
 		}
 	}
 
+	var base opnsensetest.Snapshot
 	for pass := range 7 {
 		if pass > 0 {
 			all, wanted = pick()
@@ -266,6 +272,11 @@ func runSequence(t *testing.T, rng *rand.Rand, u *unboundtest.Unbound) {
 		}
 
 		before := e.srv.Reloads()
+		if !e.r.unloaded {
+			// The reconciler takes what OPNsense holds now as what
+			// Unbound serves, until a reload succeeds.
+			base = opnsensetest.Snapshot{Hosts: e.srv.HostOverrides(), Aliases: e.srv.HostAliases()}
+		}
 		err := e.r.Reconcile(context.Background())
 		after := e.srv.Reloads()
 		if err != nil {
@@ -276,17 +287,10 @@ func runSequence(t *testing.T, rng *rand.Rand, u *unboundtest.Unbound) {
 		}
 		if len(after) > len(before) && len(before) > 0 {
 			prev, cur := before[len(before)-1], after[len(after)-1]
-			prevAnswers := func(name string) bool { return o.answers(t, prev, name) }
-			if p := withHandChanges(e, prev); o.loads(t, p) {
-				prevAnswers = func(name string) bool { return o.answers(t, p, name) }
-			} else if len(p.Hosts) > len(prev.Hosts) || len(p.Aliases) > len(prev.Aliases) {
-				// The reconciler counts rows Unbound would refuse as
-				// served; only the model can say what they answer.
-				prevAnswers = func(name string) bool { return answersA(p, name) }
-			}
+			prevAnswers := o.withHandChanges(t, e, base, prev)
 			for _, site := range wanted {
 				name := queryName(site)
-				if prevAnswers(name) && !o.answers(t, cur, name) && !deliberate(e, site, wanted) {
+				if prevAnswers(name) && !o.answers(t, cur, name) && !deliberate(e, prev, site, wanted) {
 					t.Errorf("pass %d reloaded without an A answer for %s, which the reload before it answered", pass+1, name)
 				}
 			}
@@ -313,9 +317,18 @@ func runSequence(t *testing.T, rng *rand.Rand, u *unboundtest.Unbound) {
 			t.Errorf("the reconciler did not settle: %v", err)
 		}
 	} else if reloads := e.srv.Reloads(); len(reloads) > 0 {
+		// OPNsense rebuilds Unbound's configuration from its rows by
+		// itself, so they must load too.
+		saved := opnsensetest.Snapshot{Hosts: e.srv.HostOverrides(), Aliases: e.srv.HostAliases()}
+		if !o.loads(t, saved) && !fixedRowsConflict(e) {
+			t.Errorf("after settling, Unbound would refuse the rows OPNsense holds")
+		}
+		// A row added by hand since the last reload may answer a name
+		// the reconciler then leaves alone.
 		last := reloads[len(reloads)-1]
+		answers := o.withHandChanges(t, e, opnsensetest.Snapshot{Hosts: e.srv.HostOverrides(), Aliases: e.srv.HostAliases()}, last)
 		for _, site := range wanted {
-			if name := queryName(site); !o.answers(t, last, name) && !deliberate(e, site, wanted) {
+			if name := queryName(site); !o.answers(t, last, name) && !answers(name) && !deliberate(e, last, site, wanted) {
 				t.Errorf("after settling, the last reload has no A answer for %s", name)
 			}
 		}
@@ -325,11 +338,27 @@ func runSequence(t *testing.T, rng *rand.Rand, u *unboundtest.Unbound) {
 	checkLoads(t, e.srv.Reloads(), false)
 }
 
-// withHandChanges returns prev with the rows and aliases added by hand since:
-// the reconciler cannot tell whether those were applied, and counts them as
-// served (the "Saved but never loaded" limit). The caller uses it only when
-// Unbound would load it.
-func withHandChanges(e *env, prev opnsensetest.Snapshot) opnsensetest.Snapshot {
+// withHandChanges returns what prev answers once the rows and aliases added
+// by hand since, and held in base, are counted as served. With no reload
+// pending, the reconciler cannot tell whether those were applied, and counts
+// them as served (the "Saved but never loaded" limit). base is what OPNsense
+// held when the reconciler last took its rows as served.
+func (o *oracle) withHandChanges(t *testing.T, e *env, base, prev opnsensetest.Snapshot) func(string) bool {
+	p := handChanges(e, base, prev)
+	switch {
+	case o.loads(t, p):
+		return func(name string) bool { return o.answers(t, p, name) }
+	case len(p.Hosts) > len(prev.Hosts) || len(p.Aliases) > len(prev.Aliases):
+		// The reconciler counts rows Unbound would refuse as served; only
+		// the model can say what they answer.
+		return func(name string) bool { return answersA(p, name) }
+	}
+	return func(name string) bool { return o.answers(t, prev, name) }
+}
+
+// handChanges returns prev with the rows and aliases in base added by hand
+// since.
+func handChanges(e *env, base, prev opnsensetest.Snapshot) opnsensetest.Snapshot {
 	seen := map[string]bool{}
 	for _, h := range prev.Hosts {
 		seen[h.UUID] = true
@@ -338,12 +367,12 @@ func withHandChanges(e *env, prev opnsensetest.Snapshot) opnsensetest.Snapshot {
 		seen[a.UUID] = true
 	}
 	out := opnsensetest.Snapshot{Hosts: append([]opnsensetest.HostOverride(nil), prev.Hosts...), Aliases: append([]opnsensetest.HostAlias(nil), prev.Aliases...)}
-	for _, h := range e.srv.HostOverrides() {
+	for _, h := range base.Hosts {
 		if !seen[h.UUID] && !strings.HasPrefix(h.Description, e.r.Tag()) {
 			out.Hosts = append(out.Hosts, h)
 		}
 	}
-	for _, a := range e.srv.HostAliases() {
+	for _, a := range base.Aliases {
 		if !seen[a.UUID] {
 			out.Aliases = append(out.Aliases, a)
 		}
@@ -379,18 +408,22 @@ type row struct {
 }
 
 func rows(e *env) []row {
+	return rowsOf(e, opnsensetest.Snapshot{Hosts: e.srv.HostOverrides(), Aliases: e.srv.HostAliases()})
+}
+
+func rowsOf(e *env, snap opnsensetest.Snapshot) []row {
 	aliased := map[string]bool{}
-	for _, a := range e.srv.HostAliases() {
+	for _, a := range snap.Aliases {
 		aliased[a.Host] = true
 	}
 	var out []row
 	hosts := map[string]opnsensetest.HostOverride{}
-	for _, h := range e.srv.HostOverrides() {
+	for _, h := range snap.Hosts {
 		hosts[h.UUID] = h
 		owned := strings.HasPrefix(h.Description, e.r.Tag())
 		out = append(out, row{fqdn(h.Hostname, h.Domain), h.RR, h.Enabled == "1", owned, !owned || aliased[h.UUID]})
 	}
-	for _, a := range e.srv.HostAliases() {
+	for _, a := range snap.Aliases {
 		h := hosts[a.Host]
 		host, domain := a.Hostname, a.Domain
 		if host == "" || host == "0" {
@@ -431,17 +464,22 @@ func closest(zones map[string]bool, name string) string {
 }
 
 // deliberate reports whether the documented rules let the reconciler leave
-// site unanswered, given the wanted sites. The rules are restated here from
-// docs/configuration.md rather than taken from the reconciler.
-func deliberate(e *env, site string, wanted []string) bool {
+// site unanswered, given the wanted sites and prev, the reload before. The
+// rules are restated here from docs/configuration.md rather than taken from
+// the reconciler.
+func deliberate(e *env, prev opnsensetest.Snapshot, site string, wanted []string) bool {
 	rs := rows(e)
 	if d, ok := strings.CutPrefix(site, "*."); ok {
-		return wildcardLeftOut(rs, d)
+		return wildcardLeftOut(rs, d, wanted)
 	}
 	// A disabled row by hand at the name keeps the name from a record.
+	// When an owned wildcard answered it, the wildcard is kept, unless a
+	// row the reconciler cannot remove would then be inside its zone.
 	for _, r := range rs {
 		if !r.owned && !r.enabled && r.name == site && r.rr == "A" {
-			return true
+			if z := ownedZoneAnswering(rowsOf(e, prev), site); z == "" || fixedRowInside(rs, z) {
+				return true
+			}
 		}
 	}
 	// No record is added inside the redirect zone of an enabled wildcard
@@ -459,7 +497,7 @@ func deliberate(e *env, site string, wanted []string) bool {
 	}
 	owned := map[string]bool{}
 	for _, w := range wanted {
-		if d, ok := strings.CutPrefix(w, "*."); ok && !wildcardLeftOut(rs, d) {
+		if d, ok := strings.CutPrefix(w, "*."); ok && !wildcardLeftOut(rs, d, wanted) {
 			owned[d], zones[d] = true, true
 		}
 	}
@@ -473,13 +511,21 @@ func deliberate(e *env, site string, wanted []string) bool {
 }
 
 // wildcardLeftOut reports whether the documented rules leave out a wildcard
-// at domain d: a row or alias this instance does not own would get d as its
-// closest zone, under d or at d with the wildcard's type; or an owned row
-// with aliases, which cannot be deleted, would sit under d inside it.
-func wildcardLeftOut(rs []row, d string) bool {
+// at domain d, given the wanted sites: a row or alias this instance does not
+// own, enabled or not, would get d as its closest zone, under d or at d with
+// the wildcard's type; or an owned row with aliases, which cannot be
+// deleted, would sit under d inside it. The zones are those Unbound would
+// have: the enabled wildcards the reconciler cannot remove, and the wanted
+// wildcards below d that are not left out.
+func wildcardLeftOut(rs []row, d string, wanted []string) bool {
 	zones := map[string]bool{d: true}
 	for _, r := range rs {
-		if z := zoneOf(r); z != "" && r.fixed {
+		if z := zoneOf(r); z != "" && r.fixed && r.enabled {
+			zones[z] = true
+		}
+	}
+	for _, w := range wanted {
+		if z, ok := strings.CutPrefix(w, "*."); ok && z != d && strings.HasSuffix(z, "."+d) && !wildcardLeftOut(rs, z, wanted) {
 			zones[z] = true
 		}
 	}
@@ -517,6 +563,41 @@ func fixedRowsConflict(e *env) bool {
 func disabledHandRowHolds(e *env, msg string) bool {
 	for _, r := range rows(e) {
 		if !r.owned && !r.enabled && strings.Contains(msg, r.name+" "+r.rr) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownedZoneAnswering returns the domain of the enabled owned A wildcard in
+// rs that answers site from its closest zone, or "".
+func ownedZoneAnswering(rs []row, site string) string {
+	zones := map[string]bool{}
+	for _, r := range rs {
+		if z := zoneOf(r); z != "" && r.enabled {
+			zones[z] = true
+		}
+	}
+	z := closest(zones, site)
+	for _, r := range rs {
+		if z != "" && r.owned && r.enabled && r.rr == "A" && zoneOf(r) == z {
+			return z
+		}
+	}
+	return ""
+}
+
+// fixedRowInside reports whether an enabled row in rs the reconciler cannot
+// remove would be inside a zone at z, under z and in no other zone below it.
+func fixedRowInside(rs []row, z string) bool {
+	zones := map[string]bool{z: true}
+	for _, r := range rs {
+		if d := zoneOf(r); d != "" && r.fixed && r.enabled {
+			zones[d] = true
+		}
+	}
+	for _, r := range rs {
+		if n := rendered(r); r.fixed && r.enabled && n != z && closest(zones, n) == z {
 			return true
 		}
 	}
