@@ -321,7 +321,7 @@ func servedRecords(snap opnsensetest.Snapshot) []servedRecord {
 	for _, h := range snap.Hosts {
 		byUUID[h.UUID] = h
 		if h.Enabled == "1" {
-			out = append(out, servedRecord{strings.ToLower(h.Hostname + "." + h.Domain), h.RR})
+			out = append(out, servedRecord{fqdn(h.Hostname, h.Domain), h.RR})
 		}
 	}
 	for _, a := range snap.Aliases {
@@ -337,9 +337,18 @@ func servedRecords(snap opnsensetest.Snapshot) []servedRecord {
 		if domain == "" || domain == "0" {
 			domain = h.Domain
 		}
-		out = append(out, servedRecord{strings.ToLower(host + "." + domain), h.RR})
+		out = append(out, servedRecord{fqdn(host, domain), h.RR})
 	}
 	return out
+}
+
+// fqdn returns the lowercased name OPNsense renders for host and domain: the
+// domain alone when host is blank.
+func fqdn(host, domain string) string {
+	if host == "" {
+		return strings.ToLower(domain)
+	}
+	return strings.ToLower(host + "." + domain)
 }
 
 // servedNames returns the names of the records an Unbound configuration holds.
@@ -392,20 +401,10 @@ func lastReloadAnswers(t *testing.T, srv *opnsensetest.Server, names ...string) 
 	if len(reloads) == 0 {
 		t.Fatal("Unbound was never reconfigured")
 	}
-	served := servedRecords(reloads[len(reloads)-1])
+	last := reloads[len(reloads)-1]
 	for _, want := range names {
-		ok := false
-		for _, r := range served {
-			if r.rr != "A" {
-				continue
-			}
-			zone, wild := strings.CutPrefix(r.name, "*.")
-			if r.name == want || (wild && (want == zone || strings.HasSuffix(want, "."+zone))) {
-				ok = true
-			}
-		}
-		if !ok {
-			t.Errorf("Unbound has no A answer for %s; it serves %v", want, served)
+		if !answersA(last, want) {
+			t.Errorf("Unbound has no A answer for %s; it serves %v", want, servedRecords(last))
 		}
 	}
 	if u := unboundtest.Available(t); u != nil {
@@ -942,7 +941,7 @@ func TestWildcardLeftOutOverOwnedRecordWithAlias(t *testing.T) {
 	unboundLoads(t, e.srv)
 }
 
-func TestWiderWildcardLeftOutOverOwnedWildcardWithAlias(t *testing.T) {
+func TestWiderWildcardNestsOverOwnedWildcardWithAlias(t *testing.T) {
 	e := setup(t, Config{})
 	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.sub.ws.home.arpa"}))
 	e.reconcile(t)
@@ -952,12 +951,12 @@ func TestWiderWildcardLeftOutOverOwnedWildcardWithAlias(t *testing.T) {
 		}
 	}
 
-	// *.sub.ws cannot be deleted without its alias, so *.ws could never be
-	// added. It is left out: t3 keeps its record, and a new name gets one.
+	// *.sub.ws cannot be deleted without its alias. Unbound loads nested
+	// zones, so *.ws is added around it and answers t3 and workflows.
 	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa", "caddy_2": "*.ws.home.arpa"}))
 	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
 	e.reconcile(t)
-	equal(t, e.fqdns(), []string{"*.sub.ws.home.arpa=192.168.1.10", "app.other.home.arpa=192.168.1.10", "t3.ws.home.arpa=192.168.1.10", "workflows.ws.home.arpa=192.168.1.10"})
+	equal(t, e.fqdns(), []string{"*.sub.ws.home.arpa=192.168.1.10", "*.ws.home.arpa=192.168.1.10", "app.other.home.arpa=192.168.1.10"})
 	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa", "app.other.home.arpa")
 	unboundLoads(t, e.srv)
 }
@@ -1041,5 +1040,205 @@ func TestAnswersFromClosestZone(t *testing.T) {
 		if got := n.answers(k); got != want {
 			t.Errorf("answers(%q) = %v, want %v", k, got, want)
 		}
+	}
+}
+
+// unmanagedRow returns an enabled row this instance does not own.
+func unmanagedRow(hostname, domain, rr, server string) opnsensetest.HostOverride {
+	return opnsensetest.HostOverride{Enabled: "1", Hostname: hostname, Domain: domain, RR: rr, Server: server, Description: "manual"}
+}
+
+func TestRecordAtTopOfNestedUnmanagedZoneBesideOwnedWildcard(t *testing.T) {
+	// The switch to the wildcard comes first, the hand-made zone after.
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "*.ws.home.arpa", "caddy_1": "sub.ws.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10"})
+
+	// Unbound answers sub.ws from the hand-made AAAA zone, which has no A
+	// record, so sub.ws needs its own at the top of that zone.
+	e.srv.SeedHostOverride(unmanagedRow("*", "sub.ws.home.arpa", "AAAA", "fd00::99"))
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.sub.ws.home.arpa=fd00::99", "*.ws.home.arpa=192.168.1.10", "app.other.home.arpa=192.168.1.10", "sub.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "sub.ws.home.arpa", "t3.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestWildcardAddedBesideRecordAtTopOfNestedUnmanagedZone(t *testing.T) {
+	// From records main made, with the hand-made zone already there.
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "sub.ws.home.arpa"}))
+	e.reconcile(t)
+	e.srv.SeedHostOverride(unmanagedRow("*", "sub.ws.home.arpa", "AAAA", "fd00::99"))
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "sub.ws.home.arpa", "caddy_2": "*.ws.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.sub.ws.home.arpa=fd00::99", "*.ws.home.arpa=192.168.1.10", "sub.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "sub.ws.home.arpa", "t3.ws.home.arpa", "probe.ws.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestHeldReloadThenNestedUnmanagedZoneDoesNotHoldForGood(t *testing.T) {
+	e := setup(t, Config{})
+	ctx := context.Background()
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.sub.ws.home.arpa"}))
+	e.reconcile(t)
+	// The wildcard gives way to a record whose add fails: the reload is held.
+	e.local.set(ctr("ws", map[string]string{"caddy": "api.sub.ws.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(ctx); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+	// A hand-made AAAA zone at sub.ws does not answer A, so the outer
+	// wildcard does not answer for *.sub.ws, which is added again.
+	e.srv.SeedHostOverride(unmanagedRow("*", "sub.ws.home.arpa", "AAAA", "fd00::99"))
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "*.ws.home.arpa", "caddy_1": "*.sub.ws.home.arpa"}))
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.reconcile(t)
+	lastReloadAnswers(t, e.srv, "api.sub.ws.home.arpa", "t3.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestRecordAtTopOfInnerUnmanagedZoneIsKept(t *testing.T) {
+	e := setup(t, Config{})
+	for _, domain := range []string{"ws.home.arpa", "sub.ws.home.arpa"} {
+		e.srv.SeedHostOverride(unmanagedRow("*", domain, "AAAA", "fd00::99"))
+	}
+	// main made this record; Unbound accepts it at the top of the inner zone.
+	e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "sub", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.10", Description: e.r.Tag()})
+	if err := e.r.gw.ReconfigureUnbound(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "sub.ws.home.arpa", "caddy_1": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.sub.ws.home.arpa=fd00::99", "*.ws.home.arpa=fd00::99", "app.other.home.arpa=192.168.1.10", "sub.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "sub.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestOwnedWildcardNestedUnderUnmanagedWildcardIsKept(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.sub.ws.home.arpa"}))
+	e.reconcile(t)
+	// Unbound loads these, because the TXT sits at the top of the owned
+	// zone. Deleting the owned wildcard would put it inside *.ws.
+	e.srv.SeedHostOverride(unmanagedRow("*", "ws.home.arpa", "AAAA", "fd00::99"))
+	e.srv.SeedHostOverride(unmanagedRow("sub", "ws.home.arpa", "TXT", "v=manual"))
+	if err := e.r.gw.ReconfigureUnbound(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.sub.ws.home.arpa=192.168.1.10", "*.ws.home.arpa=fd00::99", "app.other.home.arpa=192.168.1.10", "sub.ws.home.arpa=v=manual"})
+	lastReloadAnswers(t, e.srv, "probe.sub.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestOwnedWildcardKeptForNameBlockedByDisabledRecord(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.ws.home.arpa"}))
+	e.reconcile(t)
+	// t3 cannot get a record of its own while the disabled one is there, so
+	// the wildcard that answers it now stays.
+	e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "0", Hostname: "t3", Domain: "ws.home.arpa", RR: "A", Server: "192.168.1.99", Description: "manual"})
+	e.local.set(ctr("ws", map[string]string{"caddy": "t3.ws.home.arpa"}))
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10", "app.other.home.arpa=192.168.1.10", "t3.ws.home.arpa=192.168.1.99"})
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestTwoWildcardsThatCannotBeAddedAreBothLeftOut(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "x.lab.home.arpa"}))
+	e.reconcile(t)
+	for _, h := range e.srv.HostOverrides() {
+		e.srv.SeedHostAlias(h.UUID, opnsensetest.HostAlias{Enabled: "1", Hostname: h.Hostname + "-alt", Domain: "other.home.arpa"})
+	}
+	// Neither record can be deleted, so neither wildcard can be added: each
+	// is left out, one repair at a time, and the new names get records.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "*.ws.home.arpa", "caddy_1": "*.lab.home.arpa", "caddy_2": "workflows.ws.home.arpa", "caddy_3": "y.lab.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"t3.ws.home.arpa=192.168.1.10", "workflows.ws.home.arpa=192.168.1.10", "x.lab.home.arpa=192.168.1.10", "y.lab.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "workflows.ws.home.arpa", "y.lab.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestUnmanagedWildcardOfSameTypeBelowDoesNotHideOwnedWildcard(t *testing.T) {
+	e := setup(t, Config{})
+	e.srv.SeedHostOverride(unmanagedRow("*", "sub.lab.home.arpa", "A", "192.168.1.98"))
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.lab.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.lab.home.arpa=192.168.1.10", "*.sub.lab.home.arpa=192.168.1.98"})
+	lastReloadAnswers(t, e.srv, "x.lab.home.arpa", "x.sub.lab.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestNoRecordOfTheTypeAtUnmanagedWildcardDomain(t *testing.T) {
+	e := setup(t, Config{})
+	e.srv.SeedHostOverride(unmanagedRow("*", "lab.home.arpa", "A", "192.168.1.98"))
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "lab.home.arpa", "caddy_1": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.lab.home.arpa=192.168.1.98", "app.other.home.arpa=192.168.1.10"})
+	unboundLoads(t, e.srv)
+}
+
+func TestRecordAtZoneTopAnswersNamesUnderIt(t *testing.T) {
+	n := newDNSNames([]opnsense.HostOverride{
+		{Enabled: "1", Hostname: "*", Domain: "lab.home.arpa", RR: "AAAA", Server: "2001:db8::1"},
+		{Enabled: "1", Hostname: "lab", Domain: "home.arpa", RR: "A", Server: "192.0.2.1"},
+	})
+	for k, want := range map[string]bool{
+		"x.lab.home.arpa A":    true,
+		"lab.home.arpa A":      true,
+		"*.lab.home.arpa A":    true,
+		"x.lab.home.arpa AAAA": true,
+		"other.home.arpa A":    false,
+	} {
+		if got := n.answers(k); got != want {
+			t.Errorf("answers(%q) = %v, want %v", k, got, want)
+		}
+	}
+	if record, _ := n.conflict(); record != "" {
+		t.Errorf("conflict() = %q, want none", record)
+	}
+}
+
+func TestOwnedRecordGivesWayToUnmanagedWildcardOfOtherType(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy": "t3.ws.home.arpa"}))
+	e.reconcile(t)
+	// Unbound would refuse t3 inside the hand-made zone, so it is deleted on
+	// purpose rather than kept for its answer.
+	e.srv.SeedHostOverride(unmanagedRow("*", "ws.home.arpa", "AAAA", "fd00::99"))
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=fd00::99", "app.other.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestNestedOwnedWildcardKeepsRecordAtItsTop(t *testing.T) {
+	for _, alias := range []bool{false, true} {
+		t.Run(fmt.Sprintf("alias %v", alias), func(t *testing.T) {
+			e := setup(t, Config{})
+			e.local.set(ctr("ws", map[string]string{"caddy": "*.sub.ws.home.arpa"}))
+			e.reconcile(t)
+			if alias {
+				// The wildcard cannot be deleted now.
+				for _, h := range e.srv.HostOverrides() {
+					e.srv.SeedHostAlias(h.UUID, opnsensetest.HostAlias{Enabled: "1", Hostname: "files", Domain: "other.home.arpa"})
+				}
+			}
+			e.srv.SeedHostOverride(unmanagedRow("sub", "ws.home.arpa", "TXT", "v=manual"))
+			// The TXT is at the top of the owned zone, so *.ws can be
+			// added around it, and *.sub.ws stays to keep it there.
+			e.local.set(ctr("ws", map[string]string{"caddy_0": "*.sub.ws.home.arpa", "caddy_1": "*.ws.home.arpa"}))
+			e.reconcile(t)
+			equal(t, e.fqdns(), []string{"*.sub.ws.home.arpa=192.168.1.10", "*.ws.home.arpa=192.168.1.10", "sub.ws.home.arpa=v=manual"})
+			lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "api.sub.ws.home.arpa")
+			unboundLoads(t, e.srv)
+		})
 	}
 }

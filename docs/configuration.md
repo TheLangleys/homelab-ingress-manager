@@ -103,26 +103,35 @@ gives `app.home.arpa`).
 A wildcard site such as `*.ws.home.arpa` becomes a wildcard override: host
 `*`, domain `ws.home.arpa`. OPNsense serves it as an Unbound redirect zone, so
 `ws.home.arpa` and every name under it resolve to `INGRESS_DNS_TARGET`.
-Unbound refuses to start when any other record sits under a redirect zone's
-domain (a record at the domain itself is accepted), so the wildcard must be the only record under its domain:
+Unbound answers each name from its closest redirect zone, the most specific
+wildcard domain at or above it. It refuses to start when a record sits under
+the domain of its closest zone. A record at the domain itself, the top of the
+zone, is accepted, and so is a wildcard nested inside another. So the
+reconciler keeps each wildcard's zone free of other records:
 
 - The domain under the wildcard needs at least three labels. `*.home.arpa` and
   `*.lan` are skipped, because they would capture a whole domain.
-- Other names under that domain, from any container, such as
-  `t3.ws.home.arpa`, get no record of their own. The wildcard answers for them with the same
-  address. They get their records back if the wildcard label goes.
+- Other names in the wildcard's zone, from any container, such as
+  `t3.ws.home.arpa`, get no record of their own. The wildcard answers for
+  them with the same address. They get their records back if the wildcard
+  label goes. A name at the top of a nested wildcard of the other type, such
+  as `sub.ws.home.arpa` beside a hand-made `*.sub.ws.home.arpa` AAAA
+  override, is in that zone instead and keeps its record.
 - The wildcard is left out, and removed if it already exists, while a host
-  override or alias this instance does not own sits under its domain, or at
-  the domain itself with the wildcard's record type, enabled or not. A
-  wildcard this instance does not own below the domain, or one of the other
-  address type at it, is left alone: Unbound answers each from its own zone. The reconciler logs a warning naming it. The container's
+  override or alias this instance does not own, enabled or not, would be in
+  its zone: under its domain and not inside a nested wildcard there, or at
+  the domain itself with the wildcard's record type. A wildcard this instance
+  does not own below the domain, or one of the other address type at it, is
+  left alone: Unbound answers each from its own zone. The reconciler logs a
+  warning naming it. The container's
   other names then get their own records again. An existing wildcard with an
   alias attached to it is not removed, because the alias would go with it;
   see records added by hand below.
-- No record is added under the domain of an enabled wildcard this instance
-  does not own, or at the domain with that wildcard's record type. An A
-  wildcard can sit beside a hand-made AAAA wildcard at the same domain. That
-  includes a wildcard alias: an alias with host `*`, or with a blank or `0`
+- No record is added inside the zone of an enabled wildcard this instance
+  does not own, when that zone is the record's closest: under the domain, or
+  at it with that wildcard's record type. An owned wildcard can nest inside
+  one this instance does not own, and an A wildcard can sit beside a
+  hand-made AAAA wildcard at the same domain. That includes a wildcard alias: an alias with host `*`, or with a blank or `0`
   host on a wildcard override. A disabled wildcard, or an alias that is
   disabled or on a disabled host, is ignored here, because OPNsense does not
   serve it. OPNsense treats an alias host or domain of `0` as blank. Only A
@@ -200,16 +209,18 @@ unanswered:
   treats what OPNsense holds as what Unbound serves. Rows saved but never
   loaded before then, after a restart, a lost response, or a change saved in
   OPNsense without an apply, can hold back reloads for a name Unbound never
-  answered.
+  answered, or let a reload drop a name Unbound answers, until a later pass
+  completes the change.
 - **A held reload is only the reconciler's.** Held-back changes stay saved
   in OPNsense, and OPNsense rebuilds Unbound's configuration from them at
   boot, on a WAN address change, and on any apply of Unbound settings.
   Unbound then serves the gap, or refuses a conflicting set.
 - **A disabled record by hand.** A disabled host override or alias, or an
   alias of a disabled host override, at a name the container wants keeps the
-  reconciler from adding its record. When the
-  wildcard answered that name, every reload is held back, with an error
-  naming it, until the disabled record is removed.
+  reconciler from adding its record. When an owned wildcard answered that
+  name, the reconciler keeps the wildcard, even after its label goes, so it
+  goes on answering every name under its domain until the disabled record is
+  removed. Otherwise every reload is held back, with an error naming it.
 
 A wildcard site usually needs `tls.on_demand` as well, because Caddy cannot
 get a certificate for every name ahead of time.
