@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/boblangley/homelab-ingress-manager/internal/opnsense"
 	"github.com/boblangley/homelab-ingress-manager/internal/opnsense/opnsensetest"
+	"github.com/boblangley/homelab-ingress-manager/internal/unboundtest"
 )
 
 type fakeDocker struct {
@@ -282,13 +284,30 @@ func waitFor(t *testing.T, cond func() bool) {
 // wildcard, other than the wildcard itself.
 func unboundLoads(t *testing.T, srv *opnsensetest.Server) {
 	t.Helper()
-	for i, snap := range srv.Reloads() {
-		if n, zone := redirectConflict(snap); n != "" {
-			t.Fatalf("reload %d: Unbound would not start: %s is inside redirect zone %s", i+1, n, zone)
+	checkLoads(t, append(srv.Reloads(), opnsensetest.Snapshot{Hosts: srv.HostOverrides(), Aliases: srv.HostAliases()}), true)
+}
+
+// checkLoads fails unless Unbound would load each snapshot. With final set,
+// the last one is the records OPNsense holds rather than a reload.
+func checkLoads(t *testing.T, snaps []opnsensetest.Snapshot, final bool) {
+	t.Helper()
+	u := unboundtest.Available(t)
+	for i, snap := range snaps {
+		what := fmt.Sprintf("reload %d", i+1)
+		if final && i == len(snaps)-1 {
+			what = "the final records"
 		}
-	}
-	if n, zone := redirectConflict(opnsensetest.Snapshot{Hosts: srv.HostOverrides(), Aliases: srv.HostAliases()}); n != "" {
-		t.Fatalf("Unbound would not start: %s is inside redirect zone %s", n, zone)
+		if n, zone := redirectConflict(snap); n != "" {
+			t.Fatalf("%s: Unbound would not start: %s is inside redirect zone %s", what, n, zone)
+		}
+		if u == nil {
+			continue
+		}
+		for _, txt := range []bool{false, true} {
+			if err := u.Check(t, unboundtest.Render(snap, unboundtest.Options{TXTSupport: txt})); err != nil {
+				t.Fatalf("%s, TXT support %v: %v", what, txt, err)
+			}
+		}
 	}
 }
 
@@ -387,6 +406,14 @@ func lastReloadAnswers(t *testing.T, srv *opnsensetest.Server, names ...string) 
 		}
 		if !ok {
 			t.Errorf("Unbound has no A answer for %s; it serves %v", want, served)
+		}
+	}
+	if u := unboundtest.Available(t); u != nil {
+		s := u.Start(t, unboundtest.Render(reloads[len(reloads)-1], unboundtest.Options{}))
+		for _, want := range names {
+			if ips, err := s.A(want); err != nil || len(ips) == 0 {
+				t.Errorf("the real Unbound has no A answer for %s: %v", want, err)
+			}
 		}
 	}
 }
@@ -959,4 +986,43 @@ func TestUnmanagedWildcardOfOtherTypeKeepsOwnedAnswers(t *testing.T) {
 		lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "app.other.home.arpa")
 		unboundLoads(t, e.srv)
 	})
+}
+
+func TestWildcardThatCannotBeAddedDoesNotHoldReloads(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.ws.home.arpa"}))
+	e.reconcile(t)
+
+	// *.ws gives way to t3 and *.sub.ws, but adding *.sub.ws fails, so the
+	// reload is held.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.sub.ws.home.arpa"}))
+	e.srv.FailNext("/api/unbound/settings/add_host_override", 1)
+	if err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected the failed add to be reported")
+	}
+
+	// Now t3 has an alias, so *.ws can never come back. The reconciler leaves
+	// it out on purpose and reloads.
+	for _, h := range e.srv.HostOverrides() {
+		if h.Hostname == "t3" {
+			e.srv.SeedHostAlias(h.UUID, opnsensetest.HostAlias{Enabled: "1", Hostname: "files", Domain: "other.home.arpa"})
+		}
+	}
+	e.local.set(ctr("ws", map[string]string{"caddy": "*.ws.home.arpa"}))
+	e.reconcile(t)
+	if n := reloads(e.srv); n != 2 {
+		t.Fatalf("expected a reload, got %d reloads", n)
+	}
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestRecordOfOtherTypeAtDomainDoesNotHideWildcard(t *testing.T) {
+	e := setup(t, Config{})
+	e.srv.SeedHostOverride(opnsensetest.HostOverride{Enabled: "1", Hostname: "ws", Domain: "home.arpa", RR: "TXT", Server: "v=hand", Description: "manual"})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.ws.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10", "ws.home.arpa=v=hand"})
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa")
+	unboundLoads(t, e.srv)
 }

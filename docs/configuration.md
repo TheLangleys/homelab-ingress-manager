@@ -112,13 +112,16 @@ domain (a record at the domain itself is accepted), so the wildcard must be the 
   get no record of their own. The wildcard answers for them with the same
   address. They get their records back if the wildcard label goes.
 - The wildcard is left out, and removed if it already exists, while a host
-  override or alias this instance does not own sits at or under its domain,
-  enabled or not. The reconciler logs a warning naming it. The container's
+  override or alias this instance does not own sits under its domain, or at
+  the domain itself with the wildcard's record type, enabled or not. A
+  wildcard this instance does not own below the domain, or one of the other
+  address type at it, is left alone: Unbound answers each from its own zone. The reconciler logs a warning naming it. The container's
   other names then get their own records again. An existing wildcard with an
   alias attached to it is not removed, because the alias would go with it;
   see records added by hand below.
-- No record is added at or under the domain of a wildcard this instance does
-  not own. That includes a wildcard alias: an alias with host `*`, or with a
+- No record is added under the domain of a wildcard this instance does not
+  own, or at the domain with that wildcard's record type. An A wildcard can
+  sit beside a hand-made AAAA wildcard at the same domain. That includes a wildcard alias: an alias with host `*`, or with a
   blank or `0` host on a wildcard override. OPNsense treats an alias host or
   domain of `0` as blank. Only A and AAAA overrides make wildcards; a TXT or
   MX override with host `*` is an ordinary record named `*`.
@@ -130,7 +133,7 @@ domain (a record at the domain itself is accepted), so the wildcard must be the 
   and Unbound answers now, it leaves the wildcard out or keeps the existing
   record instead. For example, a record with an alias added by hand cannot
   be deleted to make way for a wildcard, so the wildcard is left out and the
-  container's names keep their own records.
+  container's names get their own records.
 - Unbound is not reconfigured while its records would break it, or while they
   would stop answering a name it answers now that a container still wants.
   Switching between a wildcard and exact records deletes before it adds, so
