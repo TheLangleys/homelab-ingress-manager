@@ -170,6 +170,7 @@ func config(t testing.TB, entries string, port int) string {
 	conf := fmt.Sprintf(`server:
 	interface: 127.0.0.1
 	port: %d
+	so-reuseport: no
 	do-daemonize: no
 	chroot: ""
 	username: ""
