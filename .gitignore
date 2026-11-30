@@ -35,3 +35,4 @@ go.work.sum
 # Local build output
 /caddy
 /homelab-ingress-manager
+.cache/
