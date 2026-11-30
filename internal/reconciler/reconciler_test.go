@@ -914,3 +914,49 @@ func TestWildcardLeftOutOverOwnedRecordWithAlias(t *testing.T) {
 	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa", "app.other.home.arpa")
 	unboundLoads(t, e.srv)
 }
+
+func TestWiderWildcardLeftOutOverOwnedWildcardWithAlias(t *testing.T) {
+	e := setup(t, Config{})
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.sub.ws.home.arpa"}))
+	e.reconcile(t)
+	for _, h := range e.srv.HostOverrides() {
+		if h.Hostname == "*" {
+			e.srv.SeedHostAlias(h.UUID, opnsensetest.HostAlias{Enabled: "1", Hostname: "files", Domain: "other.home.arpa"})
+		}
+	}
+
+	// *.sub.ws cannot be deleted without its alias, so *.ws could never be
+	// added. It is left out: t3 keeps its record, and a new name gets one.
+	e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "workflows.ws.home.arpa", "caddy_2": "*.ws.home.arpa"}))
+	e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"*.sub.ws.home.arpa=192.168.1.10", "app.other.home.arpa=192.168.1.10", "t3.ws.home.arpa=192.168.1.10", "workflows.ws.home.arpa=192.168.1.10"})
+	lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "workflows.ws.home.arpa", "app.other.home.arpa")
+	unboundLoads(t, e.srv)
+}
+
+func TestUnmanagedWildcardOfOtherTypeKeepsOwnedAnswers(t *testing.T) {
+	aaaa := opnsensetest.HostOverride{Enabled: "1", Hostname: "*", Domain: "ws.home.arpa", RR: "AAAA", Server: "fd00::99", Description: "manual"}
+	t.Run("record at its domain", func(t *testing.T) {
+		e := setup(t, Config{})
+		e.local.set(ctr("ws", map[string]string{"caddy": "ws.home.arpa"}))
+		e.reconcile(t)
+		e.srv.SeedHostOverride(aaaa)
+		e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+		e.reconcile(t)
+		equal(t, e.fqdns(), []string{"*.ws.home.arpa=fd00::99", "app.other.home.arpa=192.168.1.10", "ws.home.arpa=192.168.1.10"})
+		lastReloadAnswers(t, e.srv, "ws.home.arpa", "app.other.home.arpa")
+		unboundLoads(t, e.srv)
+	})
+	t.Run("beside an owned wildcard", func(t *testing.T) {
+		e := setup(t, Config{})
+		e.local.set(ctr("ws", map[string]string{"caddy_0": "t3.ws.home.arpa", "caddy_1": "*.ws.home.arpa"}))
+		e.reconcile(t)
+		e.srv.SeedHostOverride(aaaa)
+		e.remote.set(ctr("app", map[string]string{"caddy": "app.other.home.arpa"}))
+		e.reconcile(t)
+		equal(t, e.fqdns(), []string{"*.ws.home.arpa=192.168.1.10", "*.ws.home.arpa=fd00::99", "app.other.home.arpa=192.168.1.10"})
+		lastReloadAnswers(t, e.srv, "t3.ws.home.arpa", "app.other.home.arpa")
+		unboundLoads(t, e.srv)
+	})
+}

@@ -113,9 +113,7 @@ domain (a record at the domain itself is accepted), so the wildcard must be the 
   address. They get their records back if the wildcard label goes.
 - The wildcard is left out, and removed if it already exists, while a host
   override or alias this instance does not own sits at or under its domain,
-  enabled or not, or while a host override this instance owns there has an
-  alias, because the reconciler cannot delete it without the alias. The
-  reconciler logs a warning naming it. The container's
+  enabled or not. The reconciler logs a warning naming it. The container's
   other names then get their own records again. An existing wildcard with an
   alias attached to it is not removed, because the alias would go with it;
   see records added by hand below.
@@ -127,12 +125,18 @@ domain (a record at the domain itself is accepted), so the wildcard must be the 
 - No wildcard is made under `in-addr.arpa` or `ip6.arpa`. OPNsense adds a
   reverse (PTR) record there for every A and AAAA override, and one inside a
   wildcard's domain would stop Unbound from starting.
+- Before writing, the reconciler works out what its writes would leave if
+  they all succeeded. If that would stop answering a name a container wants
+  and Unbound answers now, it leaves the wildcard out or keeps the existing
+  record instead. For example, a record with an alias added by hand cannot
+  be deleted to make way for a wildcard, so the wildcard is left out and the
+  container's names keep their own records.
 - Unbound is not reconfigured while its records would break it, or while they
   would stop answering a name it answers now that a container still wants.
   Switching between a wildcard and exact records deletes before it adds, so
   a failed add leaves such a gap. The reconciler logs an error and holds
-  back its own reload, and the next pass that completes
-  the change reconfigures it. Other changes wait for it too. A restart
+  back its own reload, and the next pass that completes the change
+  reconfigures it. Other changes wait for it too. A restart
   forgets the gap, so the first change after one reconfigures Unbound with
   whatever OPNsense holds, as long as Unbound would load it. See
   [Known limits](#known-limits-of-wildcard-overrides).

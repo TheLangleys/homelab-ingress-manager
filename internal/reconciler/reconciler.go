@@ -225,6 +225,11 @@ func (r *Reconciler) desiredHostOverrides(containers []runningContainer) map[str
 //     domain, and a record only once no owned wildcard over it remains, for
 //     example after a failed delete.
 //
+// Before writing, the pass runs its writes as if each succeeded (planDNS).
+// When the result would stop answering a wanted name Unbound answers now,
+// for example because an owned record with an alias can never be deleted to
+// make way for a wildcard, it leaves the wildcard out or keeps the record.
+//
 // Writes go to OPNsense's configuration; Unbound serves them only after a
 // reconfigure. The pass reconfigures Unbound when it or an earlier pass
 // changed host overrides, unless the records would then break Unbound or
@@ -248,119 +253,25 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 		wanted[recordKey(h.FQDN(), h.RR)] = true
 	}
 
-	var errs []error
-	changed := false
-	// unmanaged holds the names a wildcard must not hide: rows and aliases
-	// this instance does not own, and owned rows with aliases.
-	// unmanagedRecords holds the names with record types of rows and aliases
-	// this instance does not own.
-	unmanaged := map[string]bool{}
-	unmanagedRecords := map[string]bool{}
-	var unmanagedWildcards []string
-	for _, h := range existing {
-		if r.owns(h.Description) && h.Hostname != "*" && len(h.Aliases) > 0 {
-			// It cannot be deleted, so a wildcard over it could never be added.
-			unmanaged[strings.ToLower(h.FQDN())] = true
-		}
-		if !r.owns(h.Description) {
-			unmanaged[strings.ToLower(h.FQDN())] = true
-			unmanagedRecords[recordKey(h.FQDN(), h.RR)] = true
-			if h.Hostname == "*" && isAddress(h.RR) && h.Enabled == "1" {
-				unmanagedWildcards = append(unmanagedWildcards, strings.ToLower(h.Domain))
-			}
-		}
-		for _, a := range h.Aliases {
-			unmanaged[strings.ToLower(a.FQDN())] = true
-			unmanagedRecords[recordKey(a.FQDN(), h.RR)] = true
-			if a.Hostname == "*" && isAddress(h.RR) && h.Enabled == "1" && a.Enabled == "1" {
-				unmanagedWildcards = append(unmanagedWildcards, strings.ToLower(a.Domain))
-			}
-		}
-	}
-	for k := range r.planWildcards(desired, unmanaged, unmanagedWildcards) {
-		delete(wanted, k)
-	}
-
-	// state tracks what OPNsense holds through the writes below. active is
-	// what Unbound serves: OPNsense's records, unless an earlier pass left
-	// changes unloaded.
-	state := newDNSNames(existing)
+	f := r.dnsFacts(existing)
+	// active is what Unbound serves: OPNsense's records, unless an earlier
+	// pass left changes unloaded.
 	if !r.unloaded || r.active == nil {
 		r.active = newDNSNames(existing)
 	}
-
-	// remaining holds the names of owned records still in OPNsense after the
-	// deletes below.
-	remaining := map[string]bool{}
-	for _, h := range existing {
-		if !r.owns(h.Description) {
-			continue
-		}
-		key := hostOverrideKey(h)
-		if _, want := desired[key]; want {
-			delete(desired, key) // present; any duplicate row is deleted on a later iteration
-			remaining[strings.ToLower(h.FQDN())] = true
-			continue
-		}
-		if len(h.Aliases) > 0 {
-			// OPNsense deletes a host's aliases with it, and the aliases are not ours.
-			r.log.Warn("host override has aliases not managed by this instance; leaving it alone",
-				zap.String("fqdn", h.FQDN()), zap.String("uuid", h.UUID))
-			remaining[strings.ToLower(h.FQDN())] = true
-			continue
-		}
-		if err := r.gw.DelHostOverride(ctx, h.UUID); err != nil {
-			errs = append(errs, err)
-			remaining[strings.ToLower(h.FQDN())] = true
-			continue
-		}
-		changed = true
-		state.remove(h.FQDN(), h.RR, h.Enabled == "1")
-		r.log.Info("removed host override", zap.String("fqdn", h.FQDN()), zap.String("uuid", h.UUID))
+	target, dropped := r.planDNS(existing, desired, wanted, f)
+	for k := range dropped {
+		delete(wanted, k)
 	}
 
-	for _, key := range sortedKeys(desired) {
-		h := desired[key]
-		if unmanagedRecords[recordKey(h.FQDN(), h.RR)] {
-			r.log.Warn("host override exists but is not managed by this instance; leaving it alone",
-				zap.String("fqdn", h.FQDN()))
-			continue
-		}
-		if wildcard := coveringWildcard(remaining, strings.ToLower(h.FQDN())); wildcard != "" {
-			r.log.Warn("an owned wildcard over this name is still present; adding the name on a later pass",
-				zap.String("fqdn", h.FQDN()), zap.String("wildcard", wildcard))
-			continue
-		}
-		if h.Hostname == "*" {
-			if blocker := firstWithin(remaining, strings.ToLower(h.Domain), strings.ToLower(h.FQDN())); blocker != "" {
-				r.log.Warn("an owned host override under the wildcard's domain is still present; adding the wildcard on a later pass",
-					zap.String("fqdn", h.FQDN()), zap.String("blocking", blocker))
-				continue
-			}
-		}
-		uuid, err := r.gw.AddHostOverride(ctx, h)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		changed = true
-		state.add(h.FQDN(), h.RR, true)
-		r.log.Info("added host override", zap.String("fqdn", h.FQDN()), zap.String("server", h.Server), zap.String("uuid", uuid))
-	}
-
+	state, changed, errs := r.writeDNS(ctx, existing, target, f, false)
 	if !changed && !r.unloaded {
 		return errors.Join(errs...)
 	}
 	r.unloaded = true
-	var lost []string
-	for _, k := range sortedKeys(wanted) {
-		if r.active.answers(k) && !state.answers(k) {
-			lost = append(lost, k)
-		}
-	}
-	if name, wildcard := state.conflict(); name != "" {
-		errs = append(errs, fmt.Errorf("not reloading Unbound: %s is inside the redirect zone of %s, so Unbound would refuse the configuration", name, wildcard))
-	} else if len(lost) > 0 {
+	if record, wildcard := state.conflict(); record != "" {
+		errs = append(errs, fmt.Errorf("not reloading Unbound: %s is inside the redirect zone of %s, so Unbound would refuse the configuration", record, wildcard))
+	} else if lost := r.lost(wanted, state); len(lost) > 0 {
 		errs = append(errs, fmt.Errorf("not reloading Unbound until a later pass completes the change: it would stop answering %s", strings.Join(lost, ", ")))
 	} else if err := r.gw.ReconfigureUnbound(ctx); err != nil {
 		errs = append(errs, err)
@@ -368,6 +279,220 @@ func (r *Reconciler) reconcileDNS(ctx context.Context, containers []runningConta
 		r.unloaded = false
 	}
 	return errors.Join(errs...)
+}
+
+// dnsFacts describes the rows in OPNsense this instance does not own.
+type dnsFacts struct {
+	// unmanaged holds the names of rows and aliases this instance does not
+	// own, and unmanagedRecords their recordKeys.
+	unmanaged        map[string]bool
+	unmanagedRecords map[string]bool
+	// unmanagedWildcards holds the domains of the A and AAAA wildcards among
+	// them that Unbound serves.
+	unmanagedWildcards []string
+}
+
+func (r *Reconciler) dnsFacts(existing []opnsense.HostOverride) dnsFacts {
+	f := dnsFacts{unmanaged: map[string]bool{}, unmanagedRecords: map[string]bool{}}
+	for _, h := range existing {
+		if !r.owns(h.Description) {
+			f.unmanaged[strings.ToLower(h.FQDN())] = true
+			f.unmanagedRecords[recordKey(h.FQDN(), h.RR)] = true
+			if h.Hostname == "*" && isAddress(h.RR) && h.Enabled == "1" {
+				f.unmanagedWildcards = append(f.unmanagedWildcards, strings.ToLower(h.Domain))
+			}
+		}
+		for _, a := range h.Aliases {
+			f.unmanaged[strings.ToLower(a.FQDN())] = true
+			f.unmanagedRecords[recordKey(a.FQDN(), h.RR)] = true
+			if a.Hostname == "*" && isAddress(h.RR) && h.Enabled == "1" && a.Enabled == "1" {
+				f.unmanagedWildcards = append(f.unmanagedWildcards, strings.ToLower(a.Domain))
+			}
+		}
+	}
+	return f
+}
+
+// lost returns, sorted, the wanted records Unbound answers now that state
+// would not answer.
+func (r *Reconciler) lost(wanted map[string]bool, state *dnsNames) []string {
+	var lost []string
+	for _, k := range sortedKeys(wanted) {
+		if r.active.answers(k) && !state.answers(k) {
+			lost = append(lost, k)
+		}
+	}
+	return lost
+}
+
+// planDNS returns the host overrides the pass aims for, and the recordKeys
+// of wanted wildcards it leaves out on purpose (see planWildcards).
+//
+// It starts from the wildcard rules of planWildcards, then runs the pass's
+// writes without making them, as if each succeeded. While the result would
+// stop answering a wanted record Unbound answers now, it changes the plan
+// (see repair) and runs it again, so a pass whose writes all succeed is not
+// held back for a lost answer. It stops when nothing is lost or no change
+// helps. The reload's own check still runs on what the writes did.
+func (r *Reconciler) planDNS(existing []opnsense.HostOverride, desired map[string]opnsense.HostOverride, wanted map[string]bool, f dnsFacts) (map[string]opnsense.HostOverride, map[string]bool) {
+	exclude := map[string]bool{}
+	keep := map[string]opnsense.HostOverride{}
+	build := func(log *zap.Logger) (map[string]opnsense.HostOverride, map[string]bool) {
+		target := map[string]opnsense.HostOverride{}
+		for k, h := range desired {
+			if !exclude[k] {
+				target[k] = h
+			}
+		}
+		dropped := planWildcards(log, target, f)
+		for k, h := range keep {
+			target[k] = h
+		}
+		return target, dropped
+	}
+	for range len(desired) + len(existing) + 1 {
+		target, dropped := build(zap.NewNop())
+		end, _, _ := r.writeDNS(context.Background(), existing, target, f, true)
+		check := map[string]bool{}
+		for k := range wanted {
+			if !dropped[k] {
+				check[k] = true
+			}
+		}
+		if !r.repair(existing, desired, target, end, check, exclude, keep) {
+			break
+		}
+	}
+	return build(r.log)
+}
+
+// repair makes one change to exclude or keep for the first wanted record
+// that the planned result end would stop answering, and reports whether it
+// made one. It leaves out a wanted wildcard over the record, so the record
+// is planned again without it, or else keeps the owned row that answers the
+// record now.
+func (r *Reconciler) repair(existing []opnsense.HostOverride, desired, target map[string]opnsense.HostOverride, end *dnsNames, check, exclude map[string]bool, keep map[string]opnsense.HostOverride) bool {
+	for _, k := range r.lost(check, end) {
+		name, rr := splitRecordKey(k)
+		// A wildcard over the name that the pass would not get added.
+		for _, tk := range sortedKeys(target) {
+			h := target[tk]
+			if h.Hostname != "*" || exclude[tk] {
+				continue
+			}
+			if _, ok := desired[tk]; ok && within(name, strings.ToLower(h.Domain)) {
+				exclude[tk] = true
+				return true
+			}
+		}
+		// An owned record that answers the name now.
+		zones := r.active.zones()
+		zone := closestZone(zones, name)
+		for _, h := range existing {
+			if !r.owns(h.Description) {
+				continue
+			}
+			hk := hostOverrideKey(h)
+			if _, ok := target[hk]; ok {
+				continue
+			}
+			if _, ok := keep[hk]; ok {
+				continue
+			}
+			exact := recordKey(h.FQDN(), h.RR) == k
+			wild := h.Hostname == "*" && strings.EqualFold(h.RR, rr) && strings.ToLower(h.Domain) == zone && zone != ""
+			if exact || wild {
+				keep[hk] = h
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// writeDNS deletes the owned rows not in target and adds the rows of target
+// that are missing, and returns the rows OPNsense then holds. With dry set it
+// makes no writes and logs nothing, and treats every write as successful.
+//
+// An owned row with aliases is never deleted: OPNsense deletes a host's
+// aliases with it, and the aliases are not ours. An add waits while an owned
+// wildcard over it remains, or for a wildcard, while an owned record under
+// its domain remains, for example after a failed delete.
+func (r *Reconciler) writeDNS(ctx context.Context, existing []opnsense.HostOverride, target map[string]opnsense.HostOverride, f dnsFacts, dry bool) (*dnsNames, bool, []error) {
+	log := r.log
+	if dry {
+		log = zap.NewNop()
+	}
+	var errs []error
+	changed := false
+	state := newDNSNames(existing)
+	missing := map[string]opnsense.HostOverride{}
+	for k, h := range target {
+		missing[k] = h
+	}
+	// remaining holds the names of owned records still in OPNsense after the
+	// deletes.
+	remaining := map[string]bool{}
+	for _, h := range existing {
+		if !r.owns(h.Description) {
+			continue
+		}
+		key := hostOverrideKey(h)
+		if _, want := missing[key]; want {
+			delete(missing, key) // present; any duplicate row is deleted on a later iteration
+			remaining[strings.ToLower(h.FQDN())] = true
+			continue
+		}
+		if len(h.Aliases) > 0 {
+			log.Warn("host override has aliases not managed by this instance; leaving it alone",
+				zap.String("fqdn", h.FQDN()), zap.String("uuid", h.UUID))
+			remaining[strings.ToLower(h.FQDN())] = true
+			continue
+		}
+		if !dry {
+			if err := r.gw.DelHostOverride(ctx, h.UUID); err != nil {
+				errs = append(errs, err)
+				remaining[strings.ToLower(h.FQDN())] = true
+				continue
+			}
+		}
+		changed = true
+		state.remove(h.FQDN(), h.RR, h.Enabled == "1")
+		log.Info("removed host override", zap.String("fqdn", h.FQDN()), zap.String("uuid", h.UUID))
+	}
+
+	for _, key := range sortedKeys(missing) {
+		h := missing[key]
+		if f.unmanagedRecords[recordKey(h.FQDN(), h.RR)] {
+			log.Warn("host override exists but is not managed by this instance; leaving it alone",
+				zap.String("fqdn", h.FQDN()))
+			continue
+		}
+		if wildcard := coveringWildcard(remaining, strings.ToLower(h.FQDN())); wildcard != "" {
+			log.Warn("an owned wildcard over this name is still present; adding the name on a later pass",
+				zap.String("fqdn", h.FQDN()), zap.String("wildcard", wildcard))
+			continue
+		}
+		if h.Hostname == "*" {
+			if blocker := firstWithin(remaining, strings.ToLower(h.Domain), strings.ToLower(h.FQDN())); blocker != "" {
+				log.Warn("an owned host override under the wildcard's domain is still present; adding the wildcard on a later pass",
+					zap.String("fqdn", h.FQDN()), zap.String("blocking", blocker))
+				continue
+			}
+		}
+		uuid := ""
+		if !dry {
+			var err error
+			if uuid, err = r.gw.AddHostOverride(ctx, h); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		changed = true
+		state.add(h.FQDN(), h.RR, true)
+		log.Info("added host override", zap.String("fqdn", h.FQDN()), zap.String("server", h.Server), zap.String("uuid", uuid))
+	}
+	return state, changed, errs
 }
 
 // recordKey identifies a rendered record by its lowercased name and type,
@@ -482,7 +607,7 @@ func (n *dnsNames) conflict() (record, wildcard string) {
 // record removed from desired here is deleted by the caller. It returns the
 // recordKeys of the wildcards it leaves out because they would hide a name
 // this instance does not own. Unbound may stop answering under those.
-func (r *Reconciler) planWildcards(desired map[string]opnsense.HostOverride, unmanaged map[string]bool, unmanagedWildcards []string) map[string]bool {
+func planWildcards(log *zap.Logger, desired map[string]opnsense.HostOverride, f dnsFacts) map[string]bool {
 	dropped := map[string]bool{}
 	var wildcards []string
 	for _, key := range sortedKeys(desired) {
@@ -494,13 +619,13 @@ func (r *Reconciler) planWildcards(desired map[string]opnsense.HostOverride, unm
 		if within(domain, "in-addr.arpa") || within(domain, "ip6.arpa") {
 			// OPNsense adds a PTR record under these for every A and AAAA
 			// override, and Unbound refuses one inside a redirect zone.
-			r.log.Warn("wildcard is in a reverse DNS zone; leaving it out",
+			log.Warn("wildcard is in a reverse DNS zone; leaving it out",
 				zap.String("fqdn", h.FQDN()))
 			delete(desired, key)
 			continue
 		}
-		if hidden := firstWithin(unmanaged, domain, ""); hidden != "" {
-			r.log.Warn("wildcard would hide a name not managed by this instance; leaving the wildcard out",
+		if hidden := firstWithin(f.unmanaged, domain, ""); hidden != "" {
+			log.Warn("wildcard would hide a name not managed by this instance; leaving the wildcard out",
 				zap.String("fqdn", h.FQDN()), zap.String("hidden", hidden))
 			dropped[recordKey(h.FQDN(), h.RR)] = true
 			delete(desired, key)
@@ -517,9 +642,9 @@ func (r *Reconciler) planWildcards(desired map[string]opnsense.HostOverride, unm
 				break
 			}
 		}
-		for _, domain := range unmanagedWildcards {
+		for _, domain := range f.unmanagedWildcards {
 			if within(fqdn, domain) {
-				r.log.Warn("name is under a wildcard not managed by this instance; leaving it out",
+				log.Warn("name is under a wildcard not managed by this instance; leaving it out",
 					zap.String("fqdn", h.FQDN()), zap.String("wildcard", "*."+domain))
 				delete(desired, key)
 				break

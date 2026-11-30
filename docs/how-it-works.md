@@ -60,8 +60,8 @@ the reconciler checks what is already in OPNsense:
   exists for the same name and record type, it logs a warning and skips the
   name. A wildcard must be the only record under its domain, because Unbound
   will not start otherwise. So a wildcard is skipped, and an existing one
-  removed, while such an override, any alias, or an owned override with an
-  alias sits at or under its domain. Nothing is added under a wildcard this
+  removed, while such an override or any alias sits at or under its domain,
+  or while the change would stop answering a name that works now. Nothing is added under a wildcard this
   instance does not own, and an owned record with aliases is never deleted,
   because OPNsense deletes its aliases with it. See
   [DNS host overrides](configuration.md#dns-host-overrides) for the full rules.
