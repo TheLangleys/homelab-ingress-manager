@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -205,38 +206,79 @@ type Server struct {
 }
 
 // Start runs Unbound with entries until t ends. It fails t when Unbound does
-// not start.
+// not start. Another process can take the port Start picks before Unbound
+// binds it, so when Unbound exits at startup Start tries again on another
+// port, a few times, before it fails.
 func (u *Unbound) Start(t testing.TB, entries string) *Server {
+	t.Helper()
+	var err error
+	for range 3 {
+		var s *Server
+		if s, err = u.start(t, entries); err == nil {
+			return s
+		}
+	}
+	t.Fatal(err)
+	return nil
+}
+
+// start runs Unbound once on a free port and waits for it to answer. It
+// returns an error when Unbound exits first or does not answer in time.
+func (u *Unbound) start(t testing.TB, entries string) (*Server, error) {
 	t.Helper()
 	port := freePort(t)
 	cmd := exec.Command(u.unbound, "-d", "-c", config(t, entries, port))
-	var out strings.Builder
+	var out syncBuffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	// exited is closed once Unbound has exited, so the cleanup never waits
+	// for an exit it already saw.
+	exited := make(chan struct{})
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(exited) }()
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
-		<-done
+		<-exited
 	})
 	s := &Server{addr: fmt.Sprintf("127.0.0.1:%d", port)}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		select {
-		case err := <-done:
-			t.Fatalf("Unbound exited: %v: %s", err, out.String())
+		case <-exited:
+			return nil, fmt.Errorf("Unbound exited: %v: %s", waitErr, out.String())
 		default:
 		}
 		if _, err := s.lookup("localhost", "ip4"); err == nil {
-			return s
+			return s, nil
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("Unbound did not answer within 10s: %s", out.String())
+			_ = cmd.Process.Kill()
+			<-exited
+			return nil, fmt.Errorf("Unbound did not answer within 10s: %s", out.String())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// syncBuffer is a strings.Builder that Unbound's output and Start can use at
+// once.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
 }
 
 // A returns the IPv4 addresses Unbound answers for name, or none when it

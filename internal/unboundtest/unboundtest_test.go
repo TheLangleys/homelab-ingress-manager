@@ -2,6 +2,7 @@ package unboundtest
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/boblangley/homelab-ingress-manager/internal/opnsense/opnsensetest"
@@ -43,6 +44,8 @@ func TestStartAnswers(t *testing.T) {
 			host("1", "*", "ws.home.arpa", "A", "192.0.2.1"),
 			host("2", "*", "sub.ws.home.arpa", "AAAA", "2001:db8::1"),
 			host("3", "nas", "home.arpa", "A", "192.0.2.9"),
+			host("4", "*", "lab.home.arpa", "AAAA", "2001:db8::2"),
+			host("5", "lab", "home.arpa", "A", "192.0.2.5"),
 		},
 		Aliases: []opnsensetest.HostAlias{{Host: "3", Enabled: "1", Hostname: "files", Domain: "0"}},
 	}, Options{}))
@@ -51,6 +54,7 @@ func TestStartAnswers(t *testing.T) {
 		"ws.home.arpa":       {"192.0.2.1"},
 		"x.sub.ws.home.arpa": nil, // the closest zone answers AAAA only
 		"files.home.arpa":    {"192.0.2.9"},
+		"x.lab.home.arpa":    {"192.0.2.5"}, // a record at the top of the zone answers under it
 		"missing.home.arpa":  nil,
 		"example.com":        nil,
 	} {
@@ -61,5 +65,18 @@ func TestStartAnswers(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("A(%s) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+// TestStartFailsWhenUnboundRefusesTheConfiguration checks that a failed start
+// is reported with Unbound's own error instead of hanging.
+func TestStartFailsWhenUnboundRefusesTheConfiguration(t *testing.T) {
+	u := Find(t)
+	_, err := u.start(t, Render(opnsensetest.Snapshot{Hosts: []opnsensetest.HostOverride{
+		host("1", "*", "ws.home.arpa", "A", "192.0.2.1"),
+		host("2", "t3", "ws.home.arpa", "A", "192.0.2.1"),
+	}}, Options{}))
+	if err == nil || !strings.Contains(err.Error(), "Unbound exited") {
+		t.Fatalf("start() = %v, want Unbound's exit reported", err)
 	}
 }
