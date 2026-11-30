@@ -32,9 +32,10 @@ jobs:
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
       - name: Fetch Unbound for the real-Unbound checks
+        shell: bash # with pipefail, so a failed fetch fails this step
         run: |
           sudo apt-get update -qq
-          scripts/fetch-unbound.sh "$RUNNER_TEMP/unbound" | tail -n 1 >> "$GITHUB_PATH"
+          scripts/fetch-unbound.sh "$RUNNER_TEMP/unbound" | tee /dev/stderr | tail -n 1 >> "$GITHUB_PATH"
       - run: go test -race ./...
         env:
           UNBOUND_REQUIRED: "1"
