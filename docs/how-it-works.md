@@ -64,7 +64,9 @@ the reconciler checks what is already in OPNsense:
   its domain, or at it with the wildcard's type),
   or while the change would stop answering a name that works now. Nothing is added under a wildcard this
   instance does not own, and an owned record with aliases is never deleted,
-  because OPNsense deletes its aliases with it. See
+  because OPNsense deletes its aliases with it. The rows a pass leaves must
+  load in Unbound, because OPNsense rebuilds Unbound's configuration from
+  them at boot or on any apply. See
   [DNS host overrides](configuration.md#dns-host-overrides) for the full rules.
 - **NAT:** if any other rule already forwards the same interface, protocol
   and WAN port, it logs a warning and skips the rule.

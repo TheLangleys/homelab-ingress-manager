@@ -228,8 +228,12 @@ func (r *Reconciler) desiredHostOverrides(containers []runningContainer) map[str
 //     inside the zone it makes, for example after a failed delete.
 //
 // Before writing, the pass runs its writes as if each succeeded (planDNS).
-// When the result would leave a wanted name unanswered, for example because
-// an owned record with an alias can never be deleted to make way for a
+// When Unbound would refuse the result, it leaves out an owned wildcard or
+// record, or keeps an owned nested wildcard whose deletion would put a record
+// at its top inside a zone the pass cannot remove: OPNsense rebuilds
+// Unbound's configuration from its rows by itself, so they must load. When
+// the result would leave a wanted name unanswered, for example because an
+// owned record with an alias can never be deleted to make way for a
 // wildcard, it leaves the wildcard out or keeps the record.
 //
 // Writes go to OPNsense's configuration; Unbound serves them only after a
@@ -292,15 +296,21 @@ type dnsFacts struct {
 	// them that Unbound serves, with their types, as recordKeys.
 	unmanagedWildcards []string
 	// fixedZones holds the domains of the enabled owned A and AAAA
-	// wildcards with aliases, which are never deleted.
+	// wildcards with aliases, which are never deleted, with their types, as
+	// recordKeys.
 	fixedZones []string
+	// fixed holds the recordKeys of the enabled owned rows with aliases.
+	fixed map[string]bool
 }
 
 func (r *Reconciler) dnsFacts(existing []opnsense.HostOverride) dnsFacts {
-	f := dnsFacts{unmanagedRecords: map[string]bool{}}
+	f := dnsFacts{unmanagedRecords: map[string]bool{}, fixed: map[string]bool{}}
 	for _, h := range existing {
-		if r.owns(h.Description) && len(h.Aliases) > 0 && h.Hostname == "*" && isAddress(h.RR) && h.Enabled == "1" {
-			f.fixedZones = append(f.fixedZones, strings.ToLower(h.Domain))
+		if r.owns(h.Description) && len(h.Aliases) > 0 && h.Enabled == "1" {
+			f.fixed[recordKey(h.FQDN(), h.RR)] = true
+			if h.Hostname == "*" && isAddress(h.RR) {
+				f.fixedZones = append(f.fixedZones, recordKey(h.Domain, h.RR))
+			}
 		}
 		if !r.owns(h.Description) {
 			f.unmanagedRecords[recordKey(h.FQDN(), h.RR)] = true
@@ -332,60 +342,158 @@ func (r *Reconciler) lost(wanted map[string]bool, state *dnsNames) []string {
 
 // planDNS returns the host overrides the pass aims for, and the recordKeys
 // of wanted records it leaves out on purpose: those planWildcards drops, and
-// wildcards the pass could never add.
+// those it leaves out so that Unbound loads the result.
 //
 // It starts from the wildcard rules of planWildcards, then runs the pass's
-// writes without making them, as if each succeeded. While the result would
-// leave a wanted record unanswered, it changes the plan (see repair) and runs
-// it again, so a pass whose writes all succeed is not held back for a lost
+// writes without making them, as if each succeeded. While Unbound would
+// refuse the result (see resolve), or it would leave a wanted record
+// unanswered (see repair), it changes the plan and runs it again, so a pass whose writes all succeed is not held back for a lost
 // answer, and a wildcard that can never be added does not keep the names
 // under it from their own records. It stops when no change helps. The
 // reload's own check still runs on what the writes did.
 func (r *Reconciler) planDNS(existing []opnsense.HostOverride, desired map[string]opnsense.HostOverride, wanted map[string]bool, f dnsFacts) (map[string]opnsense.HostOverride, map[string]bool) {
-	exclude := map[string]bool{}
-	keep := map[string]opnsense.HostOverride{}
+	p := &plan{exclude: map[string]string{}, keep: map[string]opnsense.HostOverride{}, refused: map[string]bool{}}
 	build := func(log *zap.Logger) (map[string]opnsense.HostOverride, map[string]bool) {
 		target := map[string]opnsense.HostOverride{}
 		for k, h := range desired {
-			if !exclude[k] {
+			if _, ok := p.exclude[k]; !ok {
 				target[k] = h
 			}
 		}
 		dropped := planWildcards(log, target, f)
-		for _, k := range sortedKeys(exclude) {
+		for _, k := range sortedKeys(p.exclude) {
 			h := desired[k]
-			log.Warn("an owned record under the wildcard's domain cannot be deleted; leaving the wildcard out",
-				zap.String("fqdn", h.FQDN()))
+			if h.Hostname == "*" {
+				log.Warn("wildcard would put a record the pass cannot remove inside its zone; leaving the wildcard out",
+					zap.String("fqdn", h.FQDN()), zap.String("record", p.exclude[k]))
+			} else {
+				log.Warn("name is in the redirect zone of a wildcard the pass cannot remove; leaving it out",
+					zap.String("fqdn", h.FQDN()), zap.String("wildcard", p.exclude[k]))
+			}
 			dropped[recordKey(h.FQDN(), h.RR)] = true
 		}
-		for k, h := range keep {
+		for k, h := range p.keep {
 			target[k] = h
 		}
 		return target, dropped
 	}
-	for range len(desired) + len(existing) + 1 {
+	for range 2*(len(desired)+len(existing)) + 1 {
 		target, dropped := build(zap.NewNop())
 		end, _, _ := r.writeDNS(context.Background(), existing, target, f, true)
+		if r.resolve(existing, desired, target, end, f, p) {
+			continue
+		}
 		check := map[string]bool{}
 		for k := range wanted {
 			if !dropped[k] {
 				check[k] = true
 			}
 		}
-		if !r.repair(existing, desired, target, end, check, exclude, keep) {
+		if !r.repair(existing, desired, target, end, check, p) {
 			break
 		}
 	}
 	return build(r.log)
 }
 
-// repair makes one change to exclude or keep for the first wanted record
+// plan holds the changes planDNS makes to the rows it aims for: the desired
+// rows it leaves out, each with the record or wildcard that keeps it out,
+// the existing owned rows it keeps, and the rows it may not keep.
+type plan struct {
+	exclude map[string]string
+	keep    map[string]opnsense.HostOverride
+	refused map[string]bool
+}
+
+// resolve makes one change to p for the first record, in sorted order, that
+// Unbound would refuse in the planned result end, and reports whether it
+// made one. Unbound must load the rows the pass leaves, because OPNsense
+// rebuilds Unbound's configuration from them by itself. In turn, it:
+//
+//   - leaves out or stops keeping the owned wildcards that make the zone,
+//     when the pass can remove all of them;
+//   - otherwise leaves out or stops keeping the owned record, when the pass
+//     can remove every row that makes it;
+//   - otherwise keeps the deepest owned wildcard the pass would delete
+//     between the record and the zone, whose zone held the record.
+//
+// A conflict among rows the pass cannot remove is left for the reload's
+// check to report.
+func (r *Reconciler) resolve(existing []opnsense.HostOverride, desired, target map[string]opnsense.HostOverride, end *dnsNames, f dnsFacts, p *plan) bool {
+	conflicts := end.conflicts()
+	for _, k := range sortedKeys(conflicts) {
+		zone := strings.TrimPrefix(conflicts[k], "*.")
+		name, _ := splitRecordKey(k)
+		isZone := func(rk string) bool {
+			n, rr := splitRecordKey(rk)
+			return isAddress(rr) && n == "*."+zone
+		}
+		isRecord := func(rk string) bool { return renderedKey(rk) == k && !isZone(rk) }
+		if r.drop(end, target, desired, f, p, isZone, k) || r.drop(end, target, desired, f, p, isRecord, "*."+zone) {
+			return true
+		}
+		best, bestKey := opnsense.HostOverride{}, ""
+		for _, h := range existing {
+			hk := hostOverrideKey(h)
+			d := strings.ToLower(h.Domain)
+			if !r.owns(h.Description) || h.Hostname != "*" || !isAddress(h.RR) || h.Enabled != "1" || p.refused[hk] {
+				continue
+			}
+			if _, ok := target[hk]; ok {
+				continue
+			}
+			if within(name, d) && d != zone && within(d, zone) && len(d) > len(best.Domain) {
+				best, bestKey = h, hk
+			}
+		}
+		if bestKey != "" {
+			p.keep[bestKey] = best
+			return true
+		}
+	}
+	return false
+}
+
+// drop leaves out, or stops keeping, every planned row whose recordKey match
+// selects, and reports whether it changed p. It does nothing when one is a
+// row the pass cannot remove: one this instance does not own, or an owned
+// row with aliases. why names the record or wildcard that keeps the rows
+// out.
+func (r *Reconciler) drop(end *dnsNames, target, desired map[string]opnsense.HostOverride, f dnsFacts, p *plan, match func(string) bool, why string) bool {
+	var keys []string
+	for rk := range end.served {
+		if !match(rk) {
+			continue
+		}
+		if f.unmanagedRecords[rk] || f.fixed[rk] {
+			return false
+		}
+		keys = append(keys, rk)
+	}
+	changed := false
+	for _, rk := range keys {
+		for tk, h := range target {
+			if recordKey(h.FQDN(), h.RR) != rk {
+				continue
+			}
+			if _, ok := p.keep[tk]; ok {
+				delete(p.keep, tk)
+				p.refused[tk], changed = true, true
+			} else if _, ok := desired[tk]; ok {
+				p.exclude[tk], changed = why, true
+			}
+		}
+	}
+	return changed
+}
+
+// repair makes one change to p for the first wanted record
 // the planned result end does not answer, and reports whether it made one.
 // It leaves out a wanted wildcard over the record that the pass could not
 // add, so the record is planned without it. Otherwise, when Unbound answers
 // the record now, it keeps the owned row that answers it: the record itself,
-// or one at the top of its closest zone.
-func (r *Reconciler) repair(existing []opnsense.HostOverride, desired, target map[string]opnsense.HostOverride, end *dnsNames, check, exclude map[string]bool, keep map[string]opnsense.HostOverride) bool {
+// or one at the top of its closest zone, unless resolve refused it.
+func (r *Reconciler) repair(existing []opnsense.HostOverride, desired, target map[string]opnsense.HostOverride, end *dnsNames, check map[string]bool, p *plan) bool {
 	for _, k := range sortedKeys(check) {
 		if end.answers(k) {
 			continue
@@ -393,11 +501,15 @@ func (r *Reconciler) repair(existing []opnsense.HostOverride, desired, target ma
 		name, rr := splitRecordKey(k)
 		for _, tk := range sortedKeys(target) {
 			h := target[tk]
-			if h.Hostname != "*" || exclude[tk] || end.served[recordKey(h.FQDN(), h.RR)] > 0 {
+			if h.Hostname != "*" || end.served[recordKey(h.FQDN(), h.RR)] > 0 {
 				continue
 			}
 			if _, ok := desired[tk]; ok && within(name, strings.ToLower(h.Domain)) {
-				exclude[tk] = true
+				record, _ := newConflict(end, h)
+				if record == "" {
+					record = k
+				}
+				p.exclude[tk] = record
 				return true
 			}
 		}
@@ -414,7 +526,7 @@ func (r *Reconciler) repair(existing []opnsense.HostOverride, desired, target ma
 			if _, ok := target[hk]; ok {
 				continue
 			}
-			if _, ok := keep[hk]; ok {
+			if _, ok := p.keep[hk]; ok || p.refused[hk] {
 				continue
 			}
 			// The row answers k when it is k, or a record of k's type at
@@ -422,7 +534,7 @@ func (r *Reconciler) repair(existing []opnsense.HostOverride, desired, target ma
 			rk := recordKey(h.FQDN(), h.RR)
 			atTop := zone != "" && zone != name && renderedKey(rk) == recordKey(zone, rr)
 			if rk == k || atTop {
-				keep[hk] = h
+				p.keep[hk] = h
 				return true
 			}
 		}
@@ -652,8 +764,8 @@ func (n *dnsNames) conflict() (record, wildcard string) {
 // purpose.
 //
 // Each name is judged by its closest redirect zone, the one Unbound answers
-// it from, counting the owned wildcards kept and the enabled A and AAAA
-// wildcards this instance does not own.
+// it from, counting the owned wildcards kept, the enabled owned ones with
+// aliases, and the enabled A and AAAA wildcards this instance does not own.
 func planWildcards(log *zap.Logger, desired map[string]opnsense.HostOverride, f dnsFacts) map[string]bool {
 	dropped := map[string]bool{}
 	// zones maps the domain of each redirect zone to the record types of
@@ -665,26 +777,33 @@ func planWildcards(log *zap.Logger, desired map[string]opnsense.HostOverride, f 
 		}
 		return zones[domain]
 	}
+	// served holds the domains of the zones Unbound will have: those of the
+	// enabled wildcards the pass cannot remove, and of the owned wildcards
+	// it keeps. Each is a zone of its own for the records under it.
+	served := map[string]bool{}
 	for _, k := range f.unmanagedWildcards {
 		domain, rr := splitRecordKey(k)
 		zone(domain)[rr] = false
+		served[domain] = true
 	}
-	// owned holds the domains of the owned wildcards the pass may keep.
-	// Each is a zone of its own for the records under it.
-	owned := map[string]bool{}
-	for _, d := range f.fixedZones {
-		owned[d] = true
+	for _, k := range f.fixedZones {
+		domain, rr := splitRecordKey(k)
+		zone(domain)[rr] = true
+		served[domain] = true
 	}
-	for _, h := range desired {
-		if h.Hostname == "*" {
-			owned[strings.ToLower(h.Domain)] = true
-		}
-	}
+	// Wildcards are decided deepest first: whether one would hide a record
+	// depends only on the zones below it.
+	var wildcards []string
 	for _, key := range sortedKeys(desired) {
-		h := desired[key]
-		if h.Hostname != "*" {
-			continue
+		if desired[key].Hostname == "*" {
+			wildcards = append(wildcards, key)
 		}
+	}
+	sort.SliceStable(wildcards, func(i, j int) bool {
+		return strings.Count(desired[wildcards[i]].Domain, ".") > strings.Count(desired[wildcards[j]].Domain, ".")
+	})
+	for _, key := range wildcards {
+		h := desired[key]
 		domain := strings.ToLower(h.Domain)
 		if within(domain, "in-addr.arpa") || within(domain, "ip6.arpa") {
 			// OPNsense adds a PTR record under these for every A and AAAA
@@ -694,7 +813,7 @@ func planWildcards(log *zap.Logger, desired map[string]opnsense.HostOverride, f 
 			delete(desired, key)
 			continue
 		}
-		if hidden := hiddenBy(f.unmanagedRecords, owned, domain, h.RR); hidden != "" {
+		if hidden := hiddenBy(f.unmanagedRecords, served, domain, h.RR); hidden != "" {
 			log.Warn("wildcard would hide a name not managed by this instance; leaving the wildcard out",
 				zap.String("fqdn", h.FQDN()), zap.String("hidden", hidden))
 			dropped[recordKey(h.FQDN(), h.RR)] = true
@@ -702,6 +821,16 @@ func planWildcards(log *zap.Logger, desired map[string]opnsense.HostOverride, f 
 			continue
 		}
 		zone(domain)[strings.ToUpper(h.RR)] = true
+		served[domain] = true
+	}
+	// held holds the records the pass cannot remove, which an owned
+	// wildcard at their domain keeps at the top of its zone.
+	held := map[string]bool{}
+	for k := range f.unmanagedRecords {
+		held[k] = true
+	}
+	for k := range f.fixed {
+		held[k] = true
 	}
 	domains := map[string]bool{}
 	for d := range zones {
@@ -718,7 +847,7 @@ func planWildcards(log *zap.Logger, desired map[string]opnsense.HostOverride, f 
 			name = strings.ToLower(h.Domain)
 			delete(domains, name)
 			z = closestZone(domains, name)
-			if owned := zones[z][rr]; z != "" && owned && len(zones[name]) == 1 && !unmanagedAt(f.unmanagedRecords, name) {
+			if owned := zones[z][rr]; z != "" && owned && len(zones[name]) == 1 && !heldAt(held, name) {
 				delete(zones, name)
 				delete(desired, key) // answered by the owned wildcard
 				continue
@@ -739,7 +868,7 @@ func planWildcards(log *zap.Logger, desired map[string]opnsense.HostOverride, f 
 		case ok:
 			// One at the domain itself is accepted, but one of the
 			// zone's type would change the wildcard's answer there.
-			log.Warn("name is in the redirect zone of a wildcard not managed by this instance; leaving it out",
+			log.Warn("name is in the redirect zone of a wildcard the pass cannot remove; leaving it out",
 				zap.String("fqdn", h.FQDN()), zap.String("wildcard", "*."+z))
 			dropped[recordKey(h.FQDN(), h.RR)] = true
 			delete(desired, key)
@@ -753,17 +882,13 @@ func planWildcards(log *zap.Logger, desired map[string]opnsense.HostOverride, f 
 // That is a record whose closest redirect zone the wildcard would become,
 // under domain, or at domain with type rr, where Unbound would add the
 // wildcard's address to it. An A or AAAA wildcard in records is a record at
-// its own domain and the top of its own zone, so one below domain, or one of
-// the other type at domain, is left alone.
-func hiddenBy(records, owned map[string]bool, domain, rr string) string {
+// its own domain, and served holds the domains of the other zones Unbound
+// will have, so a record inside one below domain, or one of the other type
+// at domain, is left alone.
+func hiddenBy(records, served map[string]bool, domain, rr string) string {
 	zones := map[string]bool{domain: true}
-	for d := range owned {
+	for d := range served {
 		zones[d] = true
-	}
-	for k := range records {
-		if name, krr := splitRecordKey(k); isAddress(krr) && strings.HasPrefix(name, "*.") {
-			zones[name[2:]] = true
-		}
 	}
 	for _, k := range sortedKeys(records) {
 		name, krr := splitRecordKey(renderedKey(k))
@@ -777,9 +902,9 @@ func hiddenBy(records, owned map[string]bool, domain, rr string) string {
 	return ""
 }
 
-// unmanagedAt reports whether a record in records is held at domain, where
-// an owned wildcard there keeps it at the top of a zone.
-func unmanagedAt(records map[string]bool, domain string) bool {
+// heldAt reports whether a record in records is held at domain, where an
+// owned wildcard there keeps it at the top of a zone.
+func heldAt(records map[string]bool, domain string) bool {
 	for k := range records {
 		if splitName(renderedKey(k)) == domain {
 			return true

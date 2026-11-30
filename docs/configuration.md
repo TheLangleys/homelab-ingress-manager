@@ -119,8 +119,10 @@ reconciler keeps each wildcard's zone free of other records:
   override, is in that zone instead and keeps its record.
 - The wildcard is left out, and removed if it already exists, while a host
   override or alias this instance does not own, enabled or not, would be in
-  its zone: under its domain and not inside a nested wildcard there, or at
-  the domain itself with the wildcard's record type. A wildcard this instance
+  its zone: under its domain and not inside an enabled nested wildcard that
+  stays there, or at the domain itself with the wildcard's record type. A
+  nested wildcard of this instance's that is itself left out protects
+  nothing. A wildcard this instance
   does not own below the domain, or one of the other address type at it, is
   left alone: Unbound answers each from its own zone. The reconciler logs a
   warning naming it. The container's
@@ -141,11 +143,16 @@ reconciler keeps each wildcard's zone free of other records:
   reverse (PTR) record there for every A and AAAA override, and one inside a
   wildcard's domain would stop Unbound from starting.
 - Before writing, the reconciler works out what its writes would leave if
-  they all succeeded. If that would stop answering a name a container wants
-  and Unbound answers now, it leaves the wildcard out or keeps the existing
-  record instead. For example, a record with an alias added by hand cannot
-  be deleted to make way for a wildcard, so the wildcard is left out and the
-  container's names get their own records.
+  they all succeeded. OPNsense rebuilds Unbound's configuration from those
+  rows by itself, at boot or on any apply, so they must load. If Unbound
+  would refuse them, the reconciler leaves out its wildcard or record that
+  causes it. When the record inside is one it cannot remove and was at the
+  top of one of its nested wildcards, it keeps that wildcard, even after the
+  label goes. If the rows would stop answering a name a container wants and
+  Unbound answers now, it leaves the wildcard out or keeps the existing
+  record instead, as long as the rows still load. For example, a record with
+  an alias added by hand cannot be deleted to make way for a wildcard, so
+  the wildcard is left out and the container's names get their own records.
 - Unbound is not reconfigured while its records would break it, or while they
   would stop answering a name it answers now that a container still wants.
   Switching between a wildcard and exact records deletes before it adds, so
@@ -220,7 +227,9 @@ unanswered:
   reconciler from adding its record. When an owned wildcard answered that
   name, the reconciler keeps the wildcard, even after its label goes, so it
   goes on answering every name under its domain until the disabled record is
-  removed. Otherwise every reload is held back, with an error naming it.
+  removed. It does not keep it when a record it cannot remove would then be
+  inside the wildcard's zone. Otherwise every reload is held back, with an
+  error naming it.
 
 A wildcard site usually needs `tls.on_demand` as well, because Caddy cannot
 get a certificate for every name ahead of time.
