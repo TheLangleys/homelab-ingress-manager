@@ -342,3 +342,11 @@ Layer 4 listeners do not create OPNsense records automatically; DNS host
 overrides still come from site labels and NAT rules from `gateway.portforward.*`
 labels. See the [caddy-l4 documentation](https://github.com/mholt/caddy-l4/tree/master/docs)
 for matchers, handlers, and UDP listener configuration.
+
+With caddy-l4 v0.1.3, each UDP client address and source port gets its own proxy flow. A flow ends when it closes or reaches the listener's `idle_timeout`, which defaults to 30 seconds. The next datagram opens a new flow and goes through route matching again. The bundled UDP implementation bounds its queues by packet count.
+
+When a layer 4 proxy half-closes a TLS connection to a client or upstream, it sends a TCP FIN after the TLS `close_notify`. TCP peers such as load balancers see that direction end while the other direction can still carry data.
+
+## HTTP/3
+
+Caddy serves HTTP/3 on UDP port 443 for HTTPS sites. The bundled Compose file publishes that port. The quic-go v0.64.1 update changes how HTTP/3 paces packets during slow start and how it recovers when packets initially judged lost are acknowledged. Existing site labels and port mappings work with the new behavior.

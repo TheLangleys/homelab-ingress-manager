@@ -68,6 +68,8 @@ subcommands work too, e.g. `docker exec <container> caddy list-modules`.
 
 ## Development
 
+Building from source requires Go 1.26.9 or later.
+
 ```sh
 go test -race ./...                      # unit tests, uses a fake OPNsense API
 export PATH="$(scripts/fetch-unbound.sh | tail -n 1):$PATH"
