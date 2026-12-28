@@ -2,7 +2,7 @@
 # Copy .env.example to .env and fill in your values, then: docker compose up -d
 services:
   ingress:
-    image: ghcr.io/boblangley/homelab-ingress-manager:latest
+    image: ghcr.io/boblangley/homelab-ingress-manager:latest@sha256:87cb460f94c8ff600a159d0c3d80835768cc40d0bdc2d385653048fdd3f09f3d
     restart: unless-stopped
     ports:
       - "80:80"
@@ -31,7 +31,7 @@ services:
   # Example app: served at https://whoami.home.arpa with a certificate from
   # Caddy's internal CA, and resolvable through OPNsense Unbound.
   whoami:
-    image: traefik/whoami
+    image: traefik/whoami@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44
     restart: unless-stopped
     networks:
       - ingress
