@@ -124,9 +124,14 @@ func TestEndToEndWithUnresolvableRemoteSocket(t *testing.T) {
 	app := docker(t, "run", "-d",
 		"-l", "caddy=http://local.home.arpa:8088",
 		"-l", "caddy.reverse_proxy={{upstreams 8080}}",
-		"alpine:3.22", "sh", "-c",
-		`mkdir -p /www && printf "hello-reachable-backend" > /www/index.html && exec httpd -f -p 8080 -h /www`)
-	t.Cleanup(func() { exec.Command("docker", "rm", "-f", app).Run() })
+		image, "respond", "--listen", ":8080", "--body", "hello-reachable-backend")
+	t.Cleanup(func() {
+		if t.Failed() {
+			logs, _ := exec.Command("docker", "logs", app).CombinedOutput()
+			t.Logf("app logs:\n%s", logs)
+		}
+		exec.Command("docker", "rm", "-f", app).Run()
+	})
 
 	manager := docker(t, "run", "-d", "--network", "host",
 		"-v", "/var/run/docker.sock:/var/run/docker.sock",
