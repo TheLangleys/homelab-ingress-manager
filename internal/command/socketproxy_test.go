@@ -479,6 +479,77 @@ func TestWrapRemoteSocketsBoundsStalledDiscoveryButKeepsEventsOpen(t *testing.T)
 	}
 }
 
+func TestWrapRemoteSocketsDoesNotFlapOnSwarmWorker503(t *testing.T) {
+	var pings atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Api-Version", "1.56")
+		switch r.URL.Path {
+		case "/_ping":
+			pings.Add(1)
+			_, _ = w.Write([]byte("OK"))
+		case "/v1.51/configs", "/v1.51/services":
+			http.Error(w, `{"message":"This node is not a swarm manager."}`, http.StatusServiceUnavailable)
+		case "/v1.51/containers/json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	rawSocket := "tcp://" + strings.TrimPrefix(upstream.URL, "http://")
+	sockets, _, _, stop, err := wrapRemoteSockets([]string{rawSocket}, nil, zap.New(core))
+	if err != nil {
+		t.Fatalf("wrapRemoteSockets: %v", err)
+	}
+	defer stop()
+
+	baseURL := "http://" + strings.TrimPrefix(sockets[0], "tcp://")
+
+	// Initial startup ping caches upstream API version.
+	resp, err := http.Get(baseURL + "/_ping")
+	if err != nil {
+		t.Fatalf("GET /_ping: %v", err)
+	}
+	resp.Body.Close()
+
+	// Repeated Swarm worker 503s on /configs and /services pass through without
+	// logging outage warnings or clearing the cached API version.
+	for range 2 {
+		for _, p := range []string{"/v1.51/configs", "/v1.51/services"} {
+			resp, err := http.Get(baseURL + p)
+			if err != nil {
+				t.Fatalf("GET %s: %v", p, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "not a swarm manager") {
+				t.Fatalf("GET %s = %d %q, want 503 swarm manager message", p, resp.StatusCode, body)
+			}
+		}
+		resp, err := http.Get(baseURL + "/v1.51/containers/json")
+		if err != nil {
+			t.Fatalf("GET /v1.51/containers/json: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1.51/containers/json status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	if got := logs.FilterMessage("remote docker socket unreachable; continuing with reachable hosts").Len(); got != 0 {
+		t.Errorf("unreachable warning count = %d, want 0", got)
+	}
+	if got := logs.FilterMessage("remote docker socket recovered").Len(); got != 0 {
+		t.Errorf("recovery info count = %d, want 0", got)
+	}
+	if got := pings.Load(); got != 1 {
+		t.Errorf("upstream /_ping count = %d, want 1 (cached API version should not reset)", got)
+	}
+}
+
 func TestWrapRemoteSocketsSkipsLocalOnly(t *testing.T) {
 	sockets, certs, wrapped, stop, err := wrapRemoteSockets([]string{"unix:///var/run/docker.sock"}, nil, zap.NewNop())
 	if err != nil {

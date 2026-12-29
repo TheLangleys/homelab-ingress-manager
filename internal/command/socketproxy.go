@@ -163,6 +163,19 @@ func isGatewayOutageStatus(code int) bool {
 	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
 }
 
+func hasOutageFallback(method, relPath string) bool {
+	switch {
+	case (method == http.MethodGet || method == http.MethodHead) && isPingPath(relPath):
+		return true
+	case method == http.MethodGet && isNetworkListPath(relPath):
+		return true
+	case method == http.MethodGet && isContainerInspectPath(relPath):
+		return true
+	default:
+		return false
+	}
+}
+
 func startRemoteSocketProxy(name string, target *url.URL, tr *http.Transport, log *zap.Logger) (string, func(), error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -270,15 +283,25 @@ func startRemoteSocketProxy(name string, target *url.URL, tr *http.Transport, lo
 	proxy.Transport = tr
 	proxy.FlushInterval = -1
 	proxy.ModifyResponse = func(resp *http.Response) error {
-		if isGatewayOutageStatus(resp.StatusCode) {
+		relPath := ""
+		if resp.Request != nil {
+			relPath = stripBasePath(resp.Request.URL.Path, basePath)
+		}
+		// Only treat 502/503/504 as a proxy outage on endpoints with an outage
+		// fallback (ping, network list, container inspect). Swarm workers
+		// normally return 503 ("This node is not a swarm manager") for /configs
+		// and /services; pass those through without flapping reachability state.
+		if isGatewayOutageStatus(resp.StatusCode) && resp.Request != nil && hasOutageFallback(resp.Request.Method, relPath) {
 			_ = resp.Body.Close()
 			return fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
 		}
-		markUp(strings.TrimSpace(resp.Header.Get("Api-Version")))
+		if !isGatewayOutageStatus(resp.StatusCode) {
+			markUp(strings.TrimSpace(resp.Header.Get("Api-Version")))
+		}
 		if resp.StatusCode == http.StatusNotFound &&
 			resp.Request != nil &&
 			resp.Request.Method == http.MethodGet &&
-			isContainerInspectPath(stripBasePath(resp.Request.URL.Path, basePath)) {
+			isContainerInspectPath(relPath) {
 			// Under default network discovery (CADDY_INGRESS_NETWORKS unset),
 			// caddy-docker-proxy inspects its own container ID on every host.
 			// A reachable remote worker legitimately returns 404 because Caddy
