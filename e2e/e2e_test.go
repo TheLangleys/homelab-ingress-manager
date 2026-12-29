@@ -60,7 +60,7 @@ func TestEndToEnd(t *testing.T) {
 			token = "rotated"
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"data":{"data":{"token":%q}}}`, token)
+		fmt.Fprintf(w, `{"data":{"data":{"token":%q},"metadata":{}}}`, token)
 	}))
 	t.Cleanup(vault.Close)
 
