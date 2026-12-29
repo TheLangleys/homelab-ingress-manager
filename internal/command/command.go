@@ -90,6 +90,9 @@ func start(fl caddycmd.Flags) error {
 	if err != nil {
 		return err
 	}
+	if _, err := setupSocketProxies(settings, log); err != nil {
+		return err
+	}
 
 	if sec != nil {
 		// Caddy runs in this process unless it is a controller only.
@@ -151,35 +154,63 @@ func startReconciler(ctx context.Context, settings Settings) (*opnsense.Client, 
 	return opn, nil
 }
 
-func dockerHosts(s Settings) ([]reconciler.DockerHost, error) {
-	sockets := s.DockerSocket
+func buildDockerClient(socket, certDir string) (*dockerclient.Client, error) {
+	opts := []dockerclient.Opt{dockerclient.WithAPIVersionNegotiation()}
+	if socket == "" {
+		opts = append(opts, dockerclient.FromEnv)
+	} else {
+		opts = append(opts, dockerclient.WithHost(socket))
+	}
+	if certDir != "" {
+		opts = append(opts, dockerclient.WithTLSClientConfig(
+			filepath.Join(certDir, "ca.pem"), filepath.Join(certDir, "cert.pem"), filepath.Join(certDir, "key.pem")))
+	}
+	return dockerclient.NewClientWithOpts(opts...)
+}
+
+func lookupIPContext(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+func configuredSockets(s Settings) (sockets, certs []string, fromEnv bool) {
+	sockets = s.DockerSocket
+	certs = s.DockerCerts
 	if len(sockets) == 0 {
-		sockets = []string{os.Getenv("DOCKER_HOST")}
+		host := os.Getenv("DOCKER_HOST")
+		if host != "" {
+			sockets = []string{host}
+			if len(certs) == 0 {
+				if certDir := os.Getenv("DOCKER_CERT_PATH"); certDir != "" {
+					certs = []string{certDir}
+				}
+			}
+			fromEnv = true
+		}
+	}
+	return sockets, certs, fromEnv
+}
+
+func dockerHosts(s Settings) ([]reconciler.DockerHost, error) {
+	sockets, certs, _ := configuredSockets(s)
+	if len(sockets) == 0 {
+		sockets = []string{""}
 	}
 	hosts := make([]reconciler.DockerHost, 0, len(sockets))
 	for i, socket := range sockets {
-		opts := []dockerclient.Opt{dockerclient.FromEnv, dockerclient.WithAPIVersionNegotiation()}
-		if socket != "" {
-			opts = append(opts, dockerclient.WithHost(socket))
+		certDir := ""
+		if i < len(certs) {
+			certDir = certs[i]
 		}
-		if i < len(s.DockerCerts) && s.DockerCerts[i] != "" {
-			dir := s.DockerCerts[i]
-			opts = append(opts, dockerclient.WithTLSClientConfig(
-				filepath.Join(dir, "ca.pem"), filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")))
-		}
-		cli, err := dockerclient.NewClientWithOpts(opts...)
+		cli, err := buildDockerClient(socket, certDir)
 		if err != nil {
 			return nil, fmt.Errorf("docker client for %q: %w", socket, err)
 		}
-		ip, err := hostIPForSocket(socket, s.HostIP, net.LookupIP)
-		if err != nil {
-			return nil, err
-		}
+		ip, resolveIP := socketHostResolver(socket, s.HostIP, lookupIPContext)
 		name := socket
 		if name == "" {
 			name = cli.DaemonHost()
 		}
-		hosts = append(hosts, reconciler.DockerHost{Name: name, IP: ip, API: cli})
+		hosts = append(hosts, reconciler.DockerHost{Name: name, IP: ip, ResolveIP: resolveIP, API: cli})
 	}
 	return hosts, nil
 }

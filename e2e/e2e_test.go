@@ -105,3 +105,70 @@ func TestEndToEnd(t *testing.T) {
 		return len(fake.HostOverrides()) == 0 && len(fake.NATRules()) == 0
 	})
 }
+
+func TestEndToEndWithUnresolvableRemoteSocket(t *testing.T) {
+	image := os.Getenv("HLIM_IMAGE")
+	if image == "" {
+		t.Skip("HLIM_IMAGE not set")
+	}
+	fake := opnsensetest.New(t)
+	fake.SeedHostOverride(opnsensetest.HostOverride{
+		Enabled:     "1",
+		Hostname:    "existing",
+		Domain:      "home.arpa",
+		RR:          "A",
+		Server:      "192.168.1.10",
+		Description: "[homelab-ingress-manager:e2e-missing] old",
+	})
+
+	app := docker(t, "run", "-d",
+		"-l", "caddy=local.home.arpa",
+		"-l", "caddy.reverse_proxy={{upstreams 80}}",
+		"alpine:3.22", "sleep", "300")
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", app).Run() })
+
+	manager := docker(t, "run", "-d", "--network", "host",
+		"-v", "/var/run/docker.sock:/var/run/docker.sock",
+		"-e", "CADDY_DOCKER_SOCKETS=unix:///var/run/docker.sock,tcp://missing-worker.invalid:2375",
+		"-e", "CADDY_INGRESS_NETWORKS=bridge",
+		"-e", "OPNSENSE_URL="+fake.URL,
+		"-e", "OPNSENSE_API_KEY="+opnsensetest.APIKey,
+		"-e", "OPNSENSE_API_SECRET="+opnsensetest.APISecret,
+		"-e", "INGRESS_HOST_IP=192.168.1.10",
+		"-e", "INGRESS_INSTANCE=e2e-missing",
+		"-e", "INGRESS_RESYNC_INTERVAL=1s",
+		"-e", "CADDY_ADMIN=127.0.0.1:2020",
+		image)
+	t.Cleanup(func() {
+		if t.Failed() {
+			logs, _ := exec.Command("docker", "logs", manager).CombinedOutput()
+			t.Logf("manager logs:\n%s", logs)
+		}
+		exec.Command("docker", "rm", "-f", manager).Run()
+	})
+
+	// Caddy starts cleanly, populates ingress networks from the reachable local
+	// host, and builds a reverse proxy upstream for the local container.
+	waitFor(t, "caddy config with local upstream", 30*time.Second, func() bool {
+		resp, err := http.Get("http://127.0.0.1:2020/config/")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		text := string(body)
+		return strings.Contains(text, "local.home.arpa") && strings.Contains(text, `"dial":`)
+	})
+
+	if state := docker(t, "inspect", "-f", "{{.State.Running}}", manager); state != "true" {
+		t.Fatalf("manager container running = %q, want true", state)
+	}
+
+	// Give the reconciler time for at least two passes and verify existing
+	// owned records are never pruned while a remote host is unreachable.
+	time.Sleep(2 * time.Second)
+	overrides := fake.HostOverrides()
+	if len(overrides) != 1 || overrides[0].Hostname != "existing" || overrides[0].Domain != "home.arpa" {
+		t.Fatalf("unexpected host overrides while remote host unreachable: %+v", overrides)
+	}
+}

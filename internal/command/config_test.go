@@ -1,6 +1,7 @@
 package command
 
 import (
+	"context"
 	"errors"
 	"net"
 	"reflect"
@@ -83,28 +84,69 @@ func TestLoadSettingsErrors(t *testing.T) {
 	}
 }
 
-func TestHostIPForSocket(t *testing.T) {
-	lookup := func(host string) ([]net.IP, error) {
-		if host == "nas.lan" {
-			return []net.IP{net.ParseIP("fd00::20"), net.ParseIP("192.168.1.20")}, nil
+func TestSocketHostResolver(t *testing.T) {
+	calls := 0
+	ipsByHost := map[string][]net.IP{
+		"nas.lan":  {net.ParseIP("fd00::20"), net.ParseIP("192.168.1.20")},
+		"v6.lan":   {net.ParseIP("fd00::30")},
+		"swap.lan": {net.ParseIP("192.168.1.40")},
+	}
+	lookup := func(_ context.Context, host string) ([]net.IP, error) {
+		calls++
+		if ips, ok := ipsByHost[host]; ok {
+			return ips, nil
 		}
 		return nil, errors.New("no such host")
 	}
-	tests := []struct {
+
+	staticTests := []struct {
 		socket, want string
-		wantErr      bool
 	}{
-		{"", "192.168.1.10", false},
-		{"unix:///var/run/docker.sock", "192.168.1.10", false},
-		{"tcp://127.0.0.1:2375", "192.168.1.10", false},
-		{"tcp://192.168.1.30:2375", "192.168.1.30", false},
-		{"https://nas.lan:2376", "192.168.1.20", false},
-		{"tcp://missing.lan:2375", "", true},
+		{"", "192.168.1.10"},
+		{"unix:///var/run/docker.sock", "192.168.1.10"},
+		{"tcp://127.0.0.1:2375", "192.168.1.10"},
+		{"tcp://192.168.1.30:2375", "192.168.1.30"},
 	}
-	for _, tt := range tests {
-		got, err := hostIPForSocket(tt.socket, "192.168.1.10", lookup)
-		if got != tt.want || (err != nil) != tt.wantErr {
-			t.Errorf("hostIPForSocket(%q) = %q, %v", tt.socket, got, err)
+	for _, tt := range staticTests {
+		got, resolve := socketHostResolver(tt.socket, "192.168.1.10", lookup)
+		if got != tt.want || resolve != nil {
+			t.Errorf("socketHostResolver(%q) = (%q, %v), want (%q, nil)", tt.socket, got, resolve != nil, tt.want)
 		}
+	}
+	if calls != 0 {
+		t.Fatalf("static sockets should not trigger DNS lookups, got %d", calls)
+	}
+
+	// Remote hostnames are not resolved until the returned resolver is called.
+	staticIP, resolve := socketHostResolver("https://nas.lan:2376", "192.168.1.10", lookup)
+	if staticIP != "" || resolve == nil {
+		t.Fatalf("expected lazy resolver for nas.lan, got (%q, %v)", staticIP, resolve != nil)
+	}
+	if calls != 0 {
+		t.Fatalf("remote hostname should not resolve eagerly, got %d calls", calls)
+	}
+	got, err := resolve(context.Background())
+	if err != nil || got != "192.168.1.20" {
+		t.Fatalf("resolve(nas.lan) = (%q, %v), want (192.168.1.20, nil)", got, err)
+	}
+
+	// Missing and IPv6-only hosts fail lazily when resolved.
+	_, resolveMissing := socketHostResolver("tcp://missing.lan:2375", "192.168.1.10", lookup)
+	if _, err := resolveMissing(context.Background()); err == nil || !strings.Contains(err.Error(), "missing.lan") {
+		t.Fatalf("expected error naming missing.lan, got %v", err)
+	}
+	_, resolveV6 := socketHostResolver("tcp://v6.lan:2375", "192.168.1.10", lookup)
+	if _, err := resolveV6(context.Background()); err == nil || !strings.Contains(err.Error(), "no IPv4") {
+		t.Fatalf("expected no IPv4 error, got %v", err)
+	}
+
+	// Subsequent calls observe updated DNS answers.
+	_, resolveSwap := socketHostResolver("tcp://swap.lan:2375", "192.168.1.10", lookup)
+	if got, err := resolveSwap(context.Background()); err != nil || got != "192.168.1.40" {
+		t.Fatalf("first resolve(swap.lan) = (%q, %v)", got, err)
+	}
+	ipsByHost["swap.lan"] = []net.IP{net.ParseIP("192.168.1.41")}
+	if got, err := resolveSwap(context.Background()); err != nil || got != "192.168.1.41" {
+		t.Fatalf("second resolve(swap.lan) = (%q, %v)", got, err)
 	}
 }

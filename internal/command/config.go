@@ -1,6 +1,7 @@
 package command
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -104,10 +105,11 @@ func loadSettings(getenv func(string) string, flags flagValues) (Settings, error
 	return s, nil
 }
 
-// hostIPForSocket returns the address port forwards to containers behind
-// socket should target: the host part of a remote socket URL, or HostIP for
-// a local socket.
-func hostIPForSocket(socket, hostIP string, lookup func(string) ([]net.IP, error)) (string, error) {
+// socketHostResolver classifies a Docker socket's port-forward target address.
+// Local sockets and literal IP addresses return a static IP and nil resolver.
+// Remote hostnames return a lazy resolver so DNS lookup happens during
+// reconcile rather than failing startup when a remote host is unavailable.
+func socketHostResolver(socket, hostIP string, lookup func(context.Context, string) ([]net.IP, error)) (string, func(context.Context) (string, error)) {
 	u, err := url.Parse(socket)
 	if socket == "" || err != nil || u.Scheme == "unix" || u.Scheme == "npipe" {
 		return hostIP, nil
@@ -122,14 +124,16 @@ func hostIPForSocket(socket, hostIP string, lookup func(string) ([]net.IP, error
 		}
 		return host, nil
 	}
-	ips, err := lookup(host)
-	if err != nil {
-		return "", fmt.Errorf("resolve docker host %q: %w", host, err)
-	}
-	for _, ip := range ips {
-		if ip.To4() != nil {
-			return ip.String(), nil
+	return "", func(ctx context.Context) (string, error) {
+		ips, err := lookup(ctx, host)
+		if err != nil {
+			return "", fmt.Errorf("resolve docker host %q: %w", host, err)
 		}
+		for _, ip := range ips {
+			if ip.To4() != nil {
+				return ip.String(), nil
+			}
+		}
+		return "", fmt.Errorf("docker host %q has no IPv4 address", host)
 	}
-	return "", fmt.Errorf("docker host %q has no IPv4 address", host)
 }
