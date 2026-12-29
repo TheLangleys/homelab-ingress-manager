@@ -83,6 +83,8 @@ every listed engine. DNS for every container points at Caddy
 container: `INGRESS_HOST_IP` for local sockets, the socket's host for remote
 ones.
 
+Remote hostnames are resolved during reconcile rather than at startup, so an unresolvable or unreachable remote host does not stop Caddy from starting or serving routes for reachable hosts. While any Docker host cannot be reached, the reconciler skips its pass so existing DNS overrides and port forwards are not pruned, and logs once when a host goes unreachable and again when it recovers.
+
 ## Testing without OPNsense
 
 `internal/opnsense/opnsensetest` is an in-memory fake of the endpoints we

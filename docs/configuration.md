@@ -25,7 +25,7 @@ Shared with caddy-docker-proxy:
 | Variable | Used for |
 | --- | --- |
 | `CADDY_DOCKER_LABEL_PREFIX` | Which labels hold site addresses (default `caddy`). |
-| `CADDY_DOCKER_SOCKETS`, `CADDY_DOCKER_CERTS_PATH` | Docker hosts to watch. Each `tcp://` or `https://` socket's host part becomes the port forward target for its containers; hostnames are resolved to IPv4. |
+| `CADDY_DOCKER_SOCKETS`, `CADDY_DOCKER_CERTS_PATH` | Docker hosts to watch. Each `tcp://` or `https://` socket's host part becomes the port forward target for its containers; hostnames are resolved to IPv4 on each reconcile pass so an unreachable remote host does not block startup. Invalid socket URLs and missing certificate directories still fail startup. |
 | `CADDY_DOCKER_MODE` | In `server` mode the reconciler does not run; it runs on the `controller` (or `standalone`) instance. |
 | `CADDY_DOCKER_ENVFILE` | Env file loaded at startup; the variables above can live there. |
 
