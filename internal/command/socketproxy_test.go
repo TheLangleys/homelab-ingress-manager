@@ -7,19 +7,19 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	dockerapi "github.com/docker/docker/api"
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/network"
-	dockerclient "github.com/docker/docker/client"
 	cdpconfig "github.com/lucaslorentz/caddy-docker-proxy/v2/config"
 	cdpdocker "github.com/lucaslorentz/caddy-docker-proxy/v2/docker"
 	cdpgenerator "github.com/lucaslorentz/caddy-docker-proxy/v2/generator"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	dockerclient "github.com/moby/moby/client"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -185,17 +185,15 @@ func TestWrapRemoteSocketsRecoversOlderDaemonAPIVersion(t *testing.T) {
 
 	// Use the same Docker client lifecycle as caddy-docker-proxy: negotiate
 	// once at startup while the worker is down (synthetic 1.51).
-	cli, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(sockets[0]))
+	cli, err := dockerclient.New(dockerclient.WithHost(sockets[0]))
 	if err != nil {
-		t.Fatalf("NewClientWithOpts: %v", err)
+		t.Fatalf("create Docker client: %v", err)
 	}
 	defer cli.Close()
 
-	ping, err := cli.Ping(context.Background())
-	if err != nil {
+	if _, err := cli.Ping(context.Background(), dockerclient.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		t.Fatalf("startup Ping while worker down: %v", err)
 	}
-	cli.NegotiateAPIVersionPing(ping)
 
 	// Bring up the recovered worker advertising API 1.47.
 	ln2, err := net.Listen("tcp", addr)
@@ -286,21 +284,19 @@ func TestDefaultNetworkDiscoverySurvivesUnreachableWorker(t *testing.T) {
 	defer stop()
 
 	newNegotiated := func(sock string) cdpdocker.Client {
-		cli, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(sock))
+		cli, err := dockerclient.New(dockerclient.WithHost(sock))
 		if err != nil {
-			t.Fatalf("NewClientWithOpts(%s): %v", sock, err)
+			t.Fatalf("create Docker client for %s: %v", sock, err)
 		}
 		t.Cleanup(func() { _ = cli.Close() })
-		ping, err := cli.Ping(context.Background())
-		if err != nil {
+		if _, err := cli.Ping(context.Background(), dockerclient.PingOptions{NegotiateAPIVersion: true}); err != nil {
 			t.Fatalf("startup Ping(%s): %v", sock, err)
 		}
-		cli.NegotiateAPIVersionPing(ping)
 		return cdpdocker.WrapClient(cli)
 	}
 
 	localMock := &cdpdocker.ClientMock{
-		ContainersData: []types.Container{
+		ContainersData: []container.Summary{
 			{
 				ID:    "app1",
 				Names: []string{"/app"},
@@ -308,16 +304,16 @@ func TestDefaultNetworkDiscoverySurvivesUnreachableWorker(t *testing.T) {
 					"caddy":               "healthy.home.arpa",
 					"caddy.reverse_proxy": "{{upstreams 80}}",
 				},
-				NetworkSettings: &types.SummaryNetworkSettings{
+				NetworkSettings: &container.NetworkSettingsSummary{
 					Networks: map[string]*network.EndpointSettings{
-						"homelab": {NetworkID: "net-1", IPAddress: "192.0.2.11"},
+						"homelab": {NetworkID: "net-1", IPAddress: netip.MustParseAddr("192.0.2.11")},
 					},
 				},
 			},
 		},
-		ContainerInspectData: map[string]types.ContainerJSON{
+		ContainerInspectData: map[string]container.InspectResponse{
 			"caddy-self": {
-				NetworkSettings: &types.NetworkSettings{
+				NetworkSettings: &container.NetworkSettings{
 					Networks: map[string]*network.EndpointSettings{
 						"homelab": {NetworkID: "net-1"},
 					},
@@ -325,7 +321,7 @@ func TestDefaultNetworkDiscoverySurvivesUnreachableWorker(t *testing.T) {
 			},
 		},
 		NetworkInspectData: map[string]network.Inspect{
-			"net-1": {ID: "net-1", Name: "homelab"},
+			"net-1": {Network: network.Network{ID: "net-1", Name: "homelab"}},
 		},
 	}
 
@@ -364,21 +360,21 @@ func TestWrapRemoteSocketsHandlesGateway503AndPreserves403(t *testing.T) {
 	}
 	defer stop()
 
-	cli, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(sockets[0]))
+	cli, err := dockerclient.New(dockerclient.WithHost(sockets[0]))
 	if err != nil {
-		t.Fatalf("NewClientWithOpts: %v", err)
+		t.Fatalf("create Docker client: %v", err)
 	}
 	defer cli.Close()
 
 	// 503 from a worker's socket proxy triggers the outage fallback on ping and networks.
-	if _, err := cli.Ping(context.Background()); err != nil {
+	if _, err := cli.Ping(context.Background(), dockerclient.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		t.Fatalf("Ping with upstream 503 should succeed synthetically, got %v", err)
 	}
-	nets, err := cli.NetworkList(context.Background(), network.ListOptions{})
-	if err != nil || len(nets) != 0 {
-		t.Fatalf("NetworkList with upstream 503 = (%v, %v), want empty list without error", nets, err)
+	nets, err := cli.NetworkList(context.Background(), dockerclient.NetworkListOptions{})
+	if err != nil || len(nets.Items) != 0 {
+		t.Fatalf("NetworkList with upstream 503 = (%v, %v), want empty list without error", nets.Items, err)
 	}
-	if _, err := cli.ContainerList(context.Background(), container.ListOptions{}); err == nil {
+	if _, err := cli.ContainerList(context.Background(), dockerclient.ContainerListOptions{}); err == nil {
 		t.Fatal("ContainerList with upstream 503 should still return an error")
 	}
 
