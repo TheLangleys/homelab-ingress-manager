@@ -172,6 +172,8 @@ func (r *Reconciler) markHostUp(name string) {
 	}
 }
 
+const hostListTimeout = 15 * time.Second
+
 // listContainers returns all running containers on all hosts. It fails if any
 // host cannot be resolved or listed, so a temporarily unreachable host never
 // causes its records to be deleted.
@@ -179,18 +181,21 @@ func (r *Reconciler) listContainers(ctx context.Context) ([]runningContainer, er
 	var result []runningContainer
 	var errs []error
 	for _, h := range r.hosts {
+		hostCtx, cancel := context.WithTimeout(ctx, hostListTimeout)
 		ip := h.IP
 		if h.ResolveIP != nil {
 			var err error
-			ip, err = h.ResolveIP(ctx)
+			ip, err = h.ResolveIP(hostCtx)
 			if err != nil {
+				cancel()
 				err = fmt.Errorf("resolve host %s: %w", h.Name, err)
 				r.markHostDown(h.Name, err)
 				errs = append(errs, err)
 				continue
 			}
 		}
-		list, err := h.API.ContainerList(ctx, container.ListOptions{})
+		list, err := h.API.ContainerList(hostCtx, container.ListOptions{})
+		cancel()
 		if err != nil {
 			err = fmt.Errorf("list containers on %s: %w", h.Name, err)
 			r.markHostDown(h.Name, err)
@@ -1136,7 +1141,8 @@ func (r *Reconciler) reconcileAndLog(ctx context.Context) {
 }
 
 // watch forwards container start/die events from one host to poke, and
-// resubscribes with backoff when the event stream fails.
+// resubscribes with backoff when the event stream fails. Host availability
+// transitions are logged by listContainers so an outage warns only once.
 func (r *Reconciler) watch(ctx context.Context, h DockerHost, poke func()) {
 	opts := events.ListOptions{Filters: filters.NewArgs(
 		filters.Arg("type", string(events.ContainerEventType)),
@@ -1144,7 +1150,6 @@ func (r *Reconciler) watch(ctx context.Context, h DockerHost, poke func()) {
 		filters.Arg("event", string(events.ActionDie)),
 	)}
 	backoff := time.Second
-	down := false
 	for ctx.Err() == nil {
 		msgs, errs := h.API.Events(ctx, opts)
 		healthy := true
@@ -1158,17 +1163,13 @@ func (r *Reconciler) watch(ctx context.Context, h DockerHost, poke func()) {
 					continue
 				}
 				backoff = time.Second
-				down = false
 				poke()
 			case err := <-errs:
 				if ctx.Err() != nil {
 					return
 				}
-				if !down {
-					r.log.Warn("docker event stream failed; resubscribing",
-						zap.String("host", h.Name), zap.Duration("backoff", backoff), zap.Error(err))
-					down = true
-				}
+				r.log.Debug("docker event stream failed; resubscribing",
+					zap.String("host", h.Name), zap.Duration("backoff", backoff), zap.Error(err))
 				healthy = false
 			}
 		}

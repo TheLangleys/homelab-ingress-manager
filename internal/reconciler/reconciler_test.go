@@ -1560,3 +1560,48 @@ func TestMultipleUnreachableHostsTrackedIndependently(t *testing.T) {
 		t.Fatalf("expected 1 override after recovery, got %d", len(srv.HostOverrides()))
 	}
 }
+
+func TestRunLogsSingleWarningWhenWatcherAndReconcileFailTogether(t *testing.T) {
+	srv := opnsensetest.New(t)
+	gw := opnsense.New(opnsense.Config{URL: srv.URL, APIKey: opnsensetest.APIKey, APISecret: opnsensetest.APISecret})
+	remote := newFakeDocker()
+	remote.listErr = errors.New("lookup socket-proxy-rp4: no such host")
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	r := New(Config{
+		DNSTarget:      "192.168.1.10",
+		Debounce:       10 * time.Millisecond,
+		ResyncInterval: time.Hour,
+	}, gw, []DockerHost{
+		{Name: "tcp://socket-proxy-rp4:2375", IP: "192.168.1.20", API: remote},
+	}, zap.New(core))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+
+	// Send an event stream error at the same time as the failing reconcile pass.
+	remote.errs <- errors.New("lookup socket-proxy-rp4: no such host")
+	waitFor(t, func() bool {
+		return logs.FilterLevelExact(zapcore.WarnLevel).Len() >= 1
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	if got := logs.FilterLevelExact(zapcore.WarnLevel).Len(); got != 1 {
+		t.Fatalf("warn count = %d, want 1; logs=%v", got, logs.All())
+	}
+
+	// Recover the host and trigger an event: exactly one recovery info log appears.
+	remote.mu.Lock()
+	remote.listErr = nil
+	remote.mu.Unlock()
+	remote.set(ctr("app", map[string]string{"caddy": "app.home.arpa"}))
+	remote.events <- events.Message{Type: events.ContainerEventType, Action: events.ActionStart}
+
+	waitFor(t, func() bool {
+		return logs.FilterMessage("docker host recovered").Len() == 1 && len(srv.HostOverrides()) == 1
+	})
+	if got := logs.FilterLevelExact(zapcore.WarnLevel).Len(); got != 1 {
+		t.Fatalf("warn count after recovery = %d, want 1", got)
+	}
+}
