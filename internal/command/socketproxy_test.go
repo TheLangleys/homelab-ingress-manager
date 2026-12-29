@@ -1,14 +1,25 @@
 package command
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	dockerapi "github.com/docker/docker/api"
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/network"
+	dockerclient "github.com/docker/docker/client"
+	cdpconfig "github.com/lucaslorentz/caddy-docker-proxy/v2/config"
+	cdpdocker "github.com/lucaslorentz/caddy-docker-proxy/v2/docker"
+	cdpgenerator "github.com/lucaslorentz/caddy-docker-proxy/v2/generator"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -37,14 +48,40 @@ func TestDockerHostsAcceptsUnresolvableRemoteHost(t *testing.T) {
 }
 
 func TestDockerHostsFailsFastOnInvalidConfig(t *testing.T) {
-	if _, err := dockerHosts(Settings{DockerSocket: []string{"not-a-valid-socket"}}); err == nil {
-		t.Fatal("expected error for invalid socket URL")
+	invalidSockets := []string{
+		"not-a-valid-socket",
+		"https://worker.invalid:badport",
+		"http://worker.invalid:badport",
+		"http://:2375",
+	}
+	for _, s := range invalidSockets {
+		if _, err := dockerHosts(Settings{DockerSocket: []string{s}}); err == nil {
+			t.Errorf("dockerHosts(%q): expected error for invalid socket URL", s)
+		}
+		if _, _, _, _, err := wrapRemoteSockets([]string{s}, nil, zap.NewNop()); err == nil {
+			t.Errorf("wrapRemoteSockets(%q): expected error for invalid socket URL", s)
+		}
+		t.Setenv("DOCKER_HOST", s)
+		if _, err := setupSocketProxies(Settings{}, zap.NewNop()); err == nil {
+			t.Errorf("setupSocketProxies(DOCKER_HOST=%q): expected error", s)
+		}
+		t.Setenv("DOCKER_HOST", "")
+		if _, err := setupSocketProxies(Settings{DockerSocket: []string{s}}, zap.NewNop()); err == nil {
+			t.Errorf("setupSocketProxies(CADDY_DOCKER_SOCKETS=%q): expected error", s)
+		}
 	}
 	if _, err := dockerHosts(Settings{
 		DockerSocket: []string{"tcp://worker.internal:2375"},
 		DockerCerts:  []string{"/nonexistent/certs/dir"},
 	}); err == nil {
 		t.Fatal("expected error for missing TLS certs directory")
+	}
+	if _, _, _, _, err := wrapRemoteSockets(
+		[]string{"tcp://worker.internal:2375"},
+		[]string{"/nonexistent/certs/dir"},
+		zap.NewNop(),
+	); err == nil {
+		t.Fatal("expected wrapRemoteSockets error for missing certs dir")
 	}
 }
 
@@ -97,6 +134,17 @@ func TestWrapRemoteSocketsDegradesWhenUnreachable(t *testing.T) {
 		t.Fatalf("/v1.51/networks = %d %q", resp.StatusCode, body)
 	}
 
+	// ContainerInspect returns empty networks for default network discovery.
+	resp, err = http.Get(baseURL + "/v1.51/containers/caddy123/json")
+	if err != nil {
+		t.Fatalf("GET /v1.51/containers/caddy123/json: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"Networks":{}`) {
+		t.Fatalf("/v1.51/containers/caddy123/json = %d %q", resp.StatusCode, body)
+	}
+
 	// ContainerList and single-network inspect still fail with 502.
 	for _, p := range []string{"/v1.51/containers/json", "/v1.51/networks/abc123"} {
 		resp, err := http.Get(baseURL + p)
@@ -109,15 +157,15 @@ func TestWrapRemoteSocketsDegradesWhenUnreachable(t *testing.T) {
 		}
 	}
 
-	// Only one transition warning was logged across all four failed calls.
+	// Only one transition warning was logged across all failed calls.
 	if got := logs.FilterMessage("remote docker socket unreachable; continuing with reachable hosts").Len(); got != 1 {
 		t.Errorf("unreachable warning count = %d, want 1", got)
 	}
 }
 
-func TestWrapRemoteSocketsForwardsAndRecovers(t *testing.T) {
-	// Reserve a loopback port, close it so the upstream starts down, then
-	// start a real HTTP server on that same port to verify recovery.
+func TestWrapRemoteSocketsRecoversOlderDaemonAPIVersion(t *testing.T) {
+	// Reserve a port, close it so the worker starts down, then bring up a fake
+	// Docker daemon advertising API 1.47 that rejects >1.47 with HTTP 400.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -135,39 +183,43 @@ func TestWrapRemoteSocketsForwardsAndRecovers(t *testing.T) {
 		t.Fatal("expected wrapped")
 	}
 
-	proxyURL := "http://" + strings.TrimPrefix(sockets[0], "tcp://")
-
-	// While upstream is down, /_ping returns synthetic 200 and /containers/json returns 502.
-	resp, err := http.Get(proxyURL + "/_ping")
+	// Use the same Docker client lifecycle as caddy-docker-proxy: negotiate
+	// once at startup while the worker is down (synthetic 1.51).
+	cli, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(sockets[0]))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("NewClientWithOpts: %v", err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("down /_ping status = %d, want 200", resp.StatusCode)
-	}
-	resp, err = http.Get(proxyURL + "/v1.51/containers/json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("down /containers/json status = %d, want 502", resp.StatusCode)
-	}
+	defer cli.Close()
 
-	// Bring upstream up on the same address.
+	ping, err := cli.Ping(context.Background())
+	if err != nil {
+		t.Fatalf("startup Ping while worker down: %v", err)
+	}
+	cli.NegotiateAPIVersionPing(ping)
+
+	// Bring up the recovered worker advertising API 1.47.
 	ln2, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("re-listen %s: %v", addr, err)
 	}
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/_ping":
-			w.Header().Set("Api-Version", "1.56")
+		w.Header().Set("Api-Version", "1.47")
+		if r.URL.Path == "/_ping" {
 			_, _ = w.Write([]byte("OK"))
-		case "/v1.51/containers/json":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"Id":"abc"}]`))
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, "/v1.47/") {
+			http.Error(w, fmt.Sprintf("client version too new: %s", r.URL.Path), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1.47/networks":
+			_, _ = w.Write([]byte(`[{"Id":"net-homelab","Name":"homelab"}]`))
+		case "/v1.47/info":
+			_, _ = w.Write([]byte(`{"Swarm":{"LocalNodeState":"inactive"}}`))
+		case "/v1.47/containers/json":
+			_, _ = w.Write([]byte(`[{"Id":"c1","Names":["/app"],"Labels":{"caddy":"recovered.home.arpa","caddy.reverse_proxy":"{{upstreams 80}}"},"NetworkSettings":{"Networks":{"homelab":{"NetworkID":"net-homelab","IPAddress":"10.0.1.50"}}}}]`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -176,30 +228,221 @@ func TestWrapRemoteSocketsForwardsAndRecovers(t *testing.T) {
 	upstream.Start()
 	defer upstream.Close()
 
-	resp, err = http.Get(proxyURL + "/v1.51/containers/json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != `[{"Id":"abc"}]` {
-		t.Fatalf("recovered /containers/json = %d %q", resp.StatusCode, body)
+	// The exact same client negotiated at startup now discovers the route
+	// through caddy-docker-proxy's generator without restarting.
+	gen := cdpgenerator.CreateGenerator(
+		[]cdpdocker.Client{cdpdocker.WrapClient(cli)},
+		cdpdocker.CreateUtils(),
+		&cdpconfig.Options{
+			LabelPrefix:     cdpgenerator.DefaultLabelPrefix,
+			IngressNetworks: []string{"homelab"},
+		},
+	)
+	caddyfileBytes, _ := gen.GenerateCaddyfile(zap.NewNop())
+	got := string(caddyfileBytes)
+	if !strings.Contains(got, "recovered.home.arpa") || !strings.Contains(got, "reverse_proxy 10.0.1.50:80") {
+		t.Fatalf("recovered worker route missing from Caddyfile:\n%s", got)
 	}
 	if got := logs.FilterMessage("remote docker socket recovered").Len(); got != 1 {
 		t.Errorf("recovery info count = %d, want 1", got)
 	}
 }
 
-func TestWrapRemoteSocketsFailsFastOnInvalidConfig(t *testing.T) {
-	if _, _, _, _, err := wrapRemoteSockets([]string{"bad-socket"}, nil, zap.NewNop()); err == nil {
-		t.Fatal("expected error for invalid socket URL")
+type staticDockerUtils struct{ id string }
+
+func (u staticDockerUtils) GetCurrentContainerID() (string, error) { return u.id, nil }
+
+func TestDefaultNetworkDiscoverySurvivesUnreachableWorker(t *testing.T) {
+	sockets, _, _, stop, err := wrapRemoteSockets([]string{"tcp://socket-proxy-missing.invalid:2375"}, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("wrapRemoteSockets: %v", err)
 	}
-	if _, _, _, _, err := wrapRemoteSockets(
-		[]string{"tcp://worker.internal:2375"},
-		[]string{"/nonexistent/certs/dir"},
-		zap.NewNop(),
-	); err == nil {
-		t.Fatal("expected error for missing certs dir")
+	defer stop()
+
+	remoteCli, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(sockets[0]))
+	if err != nil {
+		t.Fatalf("NewClientWithOpts: %v", err)
+	}
+	defer remoteCli.Close()
+	ping, err := remoteCli.Ping(context.Background())
+	if err != nil {
+		t.Fatalf("startup Ping: %v", err)
+	}
+	remoteCli.NegotiateAPIVersionPing(ping)
+
+	localMock := &cdpdocker.ClientMock{
+		ContainersData: []types.Container{
+			{
+				ID:    "app1",
+				Names: []string{"/app"},
+				Labels: map[string]string{
+					"caddy":               "healthy.home.arpa",
+					"caddy.reverse_proxy": "{{upstreams 80}}",
+				},
+				NetworkSettings: &types.SummaryNetworkSettings{
+					Networks: map[string]*network.EndpointSettings{
+						"homelab": {NetworkID: "net-1", IPAddress: "192.0.2.11"},
+					},
+				},
+			},
+		},
+		ContainerInspectData: map[string]types.ContainerJSON{
+			"caddy-self": {
+				NetworkSettings: &types.NetworkSettings{
+					Networks: map[string]*network.EndpointSettings{
+						"homelab": {NetworkID: "net-1"},
+					},
+				},
+			},
+		},
+		NetworkInspectData: map[string]network.Inspect{
+			"net-1": {ID: "net-1", Name: "homelab"},
+		},
+	}
+
+	// CADDY_INGRESS_NETWORKS is unset (nil), so generator uses ContainerInspect
+	// on every client.
+	gen := cdpgenerator.CreateGenerator(
+		[]cdpdocker.Client{localMock, cdpdocker.WrapClient(remoteCli)},
+		staticDockerUtils{id: "caddy-self"},
+		&cdpconfig.Options{LabelPrefix: cdpgenerator.DefaultLabelPrefix},
+	)
+	caddyfileBytes, _ := gen.GenerateCaddyfile(zap.NewNop())
+	got := string(caddyfileBytes)
+	if !strings.Contains(got, "reverse_proxy 192.0.2.11:80") {
+		t.Fatalf("expected healthy upstream IP under default network discovery, got:\n%s", got)
+	}
+}
+
+func TestWrapRemoteSocketsHandlesGateway503AndPreserves403(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusServiceUnavailable)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(status.Load()))
+		_, _ = w.Write([]byte("backend error"))
+	}))
+	defer upstream.Close()
+
+	rawSocket := "tcp://" + strings.TrimPrefix(upstream.URL, "http://")
+	sockets, _, _, stop, err := wrapRemoteSockets([]string{rawSocket}, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("wrapRemoteSockets: %v", err)
+	}
+	defer stop()
+
+	cli, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(sockets[0]))
+	if err != nil {
+		t.Fatalf("NewClientWithOpts: %v", err)
+	}
+	defer cli.Close()
+
+	// 503 from a worker's socket proxy triggers the outage fallback on ping and networks.
+	if _, err := cli.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping with upstream 503 should succeed synthetically, got %v", err)
+	}
+	nets, err := cli.NetworkList(context.Background(), network.ListOptions{})
+	if err != nil || len(nets) != 0 {
+		t.Fatalf("NetworkList with upstream 503 = (%v, %v), want empty list without error", nets, err)
+	}
+	if _, err := cli.ContainerList(context.Background(), container.ListOptions{}); err == nil {
+		t.Fatal("ContainerList with upstream 503 should still return an error")
+	}
+
+	// 403 permission error is passed through rather than masked as an outage.
+	status.Store(http.StatusForbidden)
+	resp, err := http.Get("http://" + strings.TrimPrefix(sockets[0], "tcp://") + "/_ping")
+	if err != nil {
+		t.Fatalf("GET /_ping with 403: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestWrapRemoteSocketsBoundsStalledDiscoveryButKeepsEventsOpen(t *testing.T) {
+	origReqTimeout := socketProxyRequestTimeout
+	origPingTimeout := socketProxyPingTimeout
+	socketProxyRequestTimeout = 120 * time.Millisecond
+	socketProxyPingTimeout = 120 * time.Millisecond
+	t.Cleanup(func() {
+		socketProxyRequestTimeout = origReqTimeout
+		socketProxyPingTimeout = origPingTimeout
+	})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_ping":
+			w.Header().Set("Api-Version", "1.51")
+			_, _ = w.Write([]byte("OK"))
+		case "/v1.51/events":
+			w.Header().Set("Api-Version", "1.51")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			flusher.Flush()
+			// Wait longer than socketProxyRequestTimeout before sending an event.
+			select {
+			case <-time.After(250 * time.Millisecond):
+				_, _ = w.Write([]byte("{\"status\":\"start\"}\n"))
+				flusher.Flush()
+			case <-r.Context().Done():
+			}
+		default:
+			// Stall until caller cancels.
+			<-r.Context().Done()
+		}
+	}))
+	defer upstream.Close()
+
+	rawSocket := "tcp://" + strings.TrimPrefix(upstream.URL, "http://")
+	sockets, _, _, stop, err := wrapRemoteSockets([]string{rawSocket}, nil, zap.NewNop())
+	if err != nil {
+		t.Fatalf("wrapRemoteSockets: %v", err)
+	}
+	defer stop()
+
+	baseURL := "http://" + strings.TrimPrefix(sockets[0], "tcp://")
+
+	// Stalled /networks returns synthetic [] within the bounded timeout.
+	start := time.Now()
+	resp, err := http.Get(baseURL + "/v1.51/networks")
+	if err != nil {
+		t.Fatalf("GET stalled /networks: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if time.Since(start) > time.Second {
+		t.Fatalf("stalled /networks blocked for %v", time.Since(start))
+	}
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "[]" {
+		t.Fatalf("stalled /networks = %d %q", resp.StatusCode, body)
+	}
+
+	// Stalled /containers/json returns 502 within the bounded timeout.
+	start = time.Now()
+	resp, err = http.Get(baseURL + "/v1.51/containers/json")
+	if err != nil {
+		t.Fatalf("GET stalled /containers/json: %v", err)
+	}
+	resp.Body.Close()
+	if time.Since(start) > time.Second {
+		t.Fatalf("stalled /containers/json blocked for %v", time.Since(start))
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("stalled /containers/json status = %d, want 502", resp.StatusCode)
+	}
+
+	// Streaming /events stays open past socketProxyRequestTimeout and delivers the event.
+	resp, err = http.Get(baseURL + "/v1.51/events")
+	if err != nil {
+		t.Fatalf("GET /events: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"status":"start"`) {
+		t.Fatalf("/events = %d %q, want streamed start event", resp.StatusCode, body)
 	}
 }
 

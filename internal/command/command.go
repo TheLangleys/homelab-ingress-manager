@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -154,11 +155,32 @@ func startReconciler(ctx context.Context, settings Settings) (*opnsense.Client, 
 	return opn, nil
 }
 
+func validateSocketURL(socket string) (*url.URL, error) {
+	parsed, err := dockerclient.ParseHostURL(socket)
+	if err != nil {
+		return nil, err
+	}
+	if isRemoteScheme(parsed.Scheme) {
+		u, err := url.Parse(socket)
+		if err != nil {
+			return nil, err
+		}
+		if u.Hostname() == "" {
+			return nil, fmt.Errorf("docker socket %q has empty host", socket)
+		}
+		return u, nil
+	}
+	return parsed, nil
+}
+
 func buildDockerClient(socket, certDir string) (*dockerclient.Client, error) {
 	opts := []dockerclient.Opt{dockerclient.WithAPIVersionNegotiation()}
 	if socket == "" {
 		opts = append(opts, dockerclient.FromEnv)
 	} else {
+		if _, err := validateSocketURL(socket); err != nil {
+			return nil, err
+		}
 		opts = append(opts, dockerclient.WithHost(socket))
 	}
 	if certDir != "" {
