@@ -9,11 +9,14 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +49,20 @@ func TestEndToEnd(t *testing.T) {
 		t.Skip("HLIM_IMAGE not set")
 	}
 	fake := opnsensetest.New(t)
+	var rotated atomic.Bool
+	vault := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/secret/data/caddy" {
+			http.NotFound(w, r)
+			return
+		}
+		token := "initial"
+		if rotated.Load() {
+			token = "rotated"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"data":{"data":{"token":%q}}}`, token)
+	}))
+	t.Cleanup(vault.Close)
 
 	// Host networking lets the container reach the fake API on 127.0.0.1.
 	manager := docker(t, "run", "-d", "--network", "host",
@@ -55,7 +72,9 @@ func TestEndToEnd(t *testing.T) {
 		"-e", "OPNSENSE_API_SECRET="+opnsensetest.APISecret,
 		"-e", "INGRESS_HOST_IP=192.168.1.10",
 		"-e", "INGRESS_INSTANCE=e2e",
-		"-e", "CADDY_ADMIN=127.0.0.1:2019",
+		"-e", "VAULT_ADDR="+vault.URL,
+		"-e", "E2E_CADDY_TOKEN=vault:secret/data/caddy#token",
+		"-e", "INGRESS_VAULT_REFRESH_INTERVAL=1s",
 		image)
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -67,7 +86,7 @@ func TestEndToEnd(t *testing.T) {
 
 	app := docker(t, "run", "-d",
 		"-l", "caddy=whoami.home.arpa",
-		"-l", "caddy.respond=hello",
+		"-l", "caddy.respond={env.E2E_CADDY_TOKEN}",
 		"-l", "gateway.portforward.0.protocol=tcp",
 		"-l", "gateway.portforward.0.src_port=2222",
 		"-l", "gateway.portforward.0.dst_port=22",
@@ -87,13 +106,20 @@ func TestEndToEnd(t *testing.T) {
 
 	// caddy-docker-proxy picked up the same labels.
 	waitFor(t, "caddy config", 30*time.Second, func() bool {
-		resp, err := http.Get("http://127.0.0.1:2019/config/")
+		resp, err := http.Get("http://localhost:2019/config/")
 		if err != nil {
 			return false
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
 		return strings.Contains(string(body), "whoami.home.arpa")
+	})
+
+	// Rotate only after a config is loaded so the refresh must reload it
+	// through the default admin address.
+	rotated.Store(true)
+	waitFor(t, "Caddy reload after Vault rotation", 15*time.Second, func() bool {
+		return strings.Contains(docker(t, "logs", manager), "Caddy reloaded with updated secrets")
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

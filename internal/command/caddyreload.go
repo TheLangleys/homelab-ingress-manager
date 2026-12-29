@@ -20,9 +20,12 @@ import (
 // the controller network, else localhost:2019. A config the controller loads
 // then moves the admin API to CADDY_ADMIN or the address the controller used
 // to reach it, which is localhost:2019 in standalone mode. So with CADDY_ADMIN
-// set it is the only address; otherwise both remaining ones are candidates.
+// set it is the only address, and off disables reloads.
 func caddyAdminAddrs(getenv func(string) string, controllerNetwork string, interfaceAddrs func() ([]net.Addr, error)) []string {
 	if v := strings.TrimSpace(getenv("CADDY_ADMIN")); v != "" {
+		if strings.EqualFold(v, "off") {
+			return nil
+		}
 		if !strings.Contains(v, "/") {
 			v = "tcp/" + v
 		}

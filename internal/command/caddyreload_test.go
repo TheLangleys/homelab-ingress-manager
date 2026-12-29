@@ -26,6 +26,8 @@ func TestCaddyAdminAddrs(t *testing.T) {
 	}{
 		{"default", "", nil, []string{"tcp/localhost:2019"}},
 		{"CADDY_ADMIN", "", map[string]string{"CADDY_ADMIN": "0.0.0.0:2020"}, []string{"tcp/0.0.0.0:2020"}},
+		{"CADDY_ADMIN off", "10.200.0.0/16", map[string]string{"CADDY_ADMIN": "off"}, nil},
+		{"CADDY_ADMIN padded OFF", "", map[string]string{"CADDY_ADMIN": " OFF "}, nil},
 		{"CADDY_ADMIN unix", "10.200.0.0/16", map[string]string{"CADDY_ADMIN": "unix//run/caddy.sock"}, []string{"unix//run/caddy.sock"}},
 		{"controller network flag", "10.200.0.0/16", nil, []string{"tcp/10.200.0.5:2019", "tcp/localhost:2019"}},
 		{"controller network env", "", map[string]string{"CADDY_CONTROLLER_NETWORK": "10.200.0.0/16"}, []string{"tcp/10.200.0.5:2019", "tcp/localhost:2019"}},
