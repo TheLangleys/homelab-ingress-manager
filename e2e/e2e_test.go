@@ -122,9 +122,10 @@ func TestEndToEndWithUnresolvableRemoteSocket(t *testing.T) {
 	})
 
 	app := docker(t, "run", "-d",
-		"-l", "caddy=local.home.arpa",
-		"-l", "caddy.reverse_proxy={{upstreams 80}}",
-		"alpine:3.22", "sleep", "300")
+		"-l", "caddy=http://local.home.arpa:8088",
+		"-l", "caddy.reverse_proxy={{upstreams 8080}}",
+		"alpine:3.22", "sh", "-c",
+		`mkdir -p /www && printf "hello-reachable-backend" > /www/index.html && exec httpd -f -p 8080 -h /www`)
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", app).Run() })
 
 	manager := docker(t, "run", "-d", "--network", "host",
@@ -148,16 +149,21 @@ func TestEndToEndWithUnresolvableRemoteSocket(t *testing.T) {
 	})
 
 	// Caddy starts cleanly, populates ingress networks from the reachable local
-	// host, and builds a reverse proxy upstream for the local container.
-	waitFor(t, "caddy config with local upstream", 30*time.Second, func() bool {
-		resp, err := http.Get("http://127.0.0.1:2019/config/")
+	// host, and proxies real HTTP traffic to the reachable backend container.
+	client := &http.Client{Timeout: 2 * time.Second}
+	waitFor(t, "HTTP response through Caddy for local backend", 30*time.Second, func() bool {
+		req, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:8088/", nil)
+		if err != nil {
+			return false
+		}
+		req.Host = "local.home.arpa"
+		resp, err := client.Do(req)
 		if err != nil {
 			return false
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
-		text := string(body)
-		return strings.Contains(text, "local.home.arpa") && strings.Contains(text, `"dial":`)
+		return resp.StatusCode == http.StatusOK && string(body) == "hello-reachable-backend"
 	})
 
 	if state := docker(t, "inspect", "-f", "{{.State.Running}}", manager); state != "true" {
