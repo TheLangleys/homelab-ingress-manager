@@ -253,22 +253,51 @@ type staticDockerUtils struct{ id string }
 func (u staticDockerUtils) GetCurrentContainerID() (string, error) { return u.id, nil }
 
 func TestDefaultNetworkDiscoverySurvivesUnreachableWorker(t *testing.T) {
-	sockets, _, _, stop, err := wrapRemoteSockets([]string{"tcp://socket-proxy-missing.invalid:2375"}, nil, zap.NewNop())
+	// Reachable remote worker that does not host Caddy returns 404 for Caddy's
+	// container ID during default network discovery, while serving its own containers.
+	reachableWorker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Api-Version", "1.51")
+		switch r.URL.Path {
+		case "/_ping":
+			_, _ = w.Write([]byte("OK"))
+		case "/v1.51/info":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Swarm":{"LocalNodeState":"inactive"}}`))
+		case "/v1.51/containers/json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"Id":"r1","Names":["/worker-app"],"Labels":{"caddy":"worker.home.arpa","caddy.reverse_proxy":"{{upstreams 80}}"},"NetworkSettings":{"Networks":{"homelab":{"NetworkID":"net-1","IPAddress":"192.0.2.22"}}}}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer reachableWorker.Close()
+
+	sockets, _, _, stop, err := wrapRemoteSockets(
+		[]string{
+			"tcp://" + strings.TrimPrefix(reachableWorker.URL, "http://"),
+			"tcp://socket-proxy-missing.invalid:2375",
+		},
+		nil,
+		zap.NewNop(),
+	)
 	if err != nil {
 		t.Fatalf("wrapRemoteSockets: %v", err)
 	}
 	defer stop()
 
-	remoteCli, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(sockets[0]))
-	if err != nil {
-		t.Fatalf("NewClientWithOpts: %v", err)
+	newNegotiated := func(sock string) cdpdocker.Client {
+		cli, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(sock))
+		if err != nil {
+			t.Fatalf("NewClientWithOpts(%s): %v", sock, err)
+		}
+		t.Cleanup(func() { _ = cli.Close() })
+		ping, err := cli.Ping(context.Background())
+		if err != nil {
+			t.Fatalf("startup Ping(%s): %v", sock, err)
+		}
+		cli.NegotiateAPIVersionPing(ping)
+		return cdpdocker.WrapClient(cli)
 	}
-	defer remoteCli.Close()
-	ping, err := remoteCli.Ping(context.Background())
-	if err != nil {
-		t.Fatalf("startup Ping: %v", err)
-	}
-	remoteCli.NegotiateAPIVersionPing(ping)
 
 	localMock := &cdpdocker.ClientMock{
 		ContainersData: []types.Container{
@@ -301,16 +330,20 @@ func TestDefaultNetworkDiscoverySurvivesUnreachableWorker(t *testing.T) {
 	}
 
 	// CADDY_INGRESS_NETWORKS is unset (nil), so generator uses ContainerInspect
-	// on every client.
+	// across all three hosts: local (owns caddy-self), reachable remote (404),
+	// and unreachable remote (dial error).
 	gen := cdpgenerator.CreateGenerator(
-		[]cdpdocker.Client{localMock, cdpdocker.WrapClient(remoteCli)},
+		[]cdpdocker.Client{localMock, newNegotiated(sockets[0]), newNegotiated(sockets[1])},
 		staticDockerUtils{id: "caddy-self"},
 		&cdpconfig.Options{LabelPrefix: cdpgenerator.DefaultLabelPrefix},
 	)
 	caddyfileBytes, _ := gen.GenerateCaddyfile(zap.NewNop())
 	got := string(caddyfileBytes)
 	if !strings.Contains(got, "reverse_proxy 192.0.2.11:80") {
-		t.Fatalf("expected healthy upstream IP under default network discovery, got:\n%s", got)
+		t.Fatalf("expected healthy local upstream IP under default network discovery, got:\n%s", got)
+	}
+	if !strings.Contains(got, "reverse_proxy 192.0.2.22:80") {
+		t.Fatalf("expected reachable remote worker upstream IP under default network discovery, got:\n%s", got)
 	}
 }
 

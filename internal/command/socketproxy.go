@@ -275,6 +275,23 @@ func startRemoteSocketProxy(name string, target *url.URL, tr *http.Transport, lo
 			return fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
 		}
 		markUp(strings.TrimSpace(resp.Header.Get("Api-Version")))
+		if resp.StatusCode == http.StatusNotFound &&
+			resp.Request != nil &&
+			resp.Request.Method == http.MethodGet &&
+			isContainerInspectPath(stripBasePath(resp.Request.URL.Path, basePath)) {
+			// Under default network discovery (CADDY_INGRESS_NETWORKS unset),
+			// caddy-docker-proxy inspects its own container ID on every host.
+			// A reachable remote worker legitimately returns 404 because Caddy
+			// does not run there; return empty networks so discovery succeeds.
+			_ = resp.Body.Close()
+			body := "{\"NetworkSettings\":{\"Networks\":{}}}\n"
+			resp.StatusCode = http.StatusOK
+			resp.Status = "200 OK"
+			resp.Header.Set("Content-Type", "application/json")
+			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			resp.ContentLength = int64(len(body))
+			resp.Body = io.NopCloser(strings.NewReader(body))
+		}
 		return nil
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
