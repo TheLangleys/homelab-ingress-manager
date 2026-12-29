@@ -16,7 +16,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: wyrd-company/intentional@f2d3d76bb913eccd298955509a433c73c555e0b8 # 0.5.0
+      - uses: wyrd-company/intentional@e060336ee919d107c27a16bceb32120c63d781f1 # 0.6.1
         with:
           command: check
           intentional-version: 0.5.0
