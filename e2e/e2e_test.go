@@ -137,7 +137,7 @@ func TestEndToEndWithUnresolvableRemoteSocket(t *testing.T) {
 		"-e", "INGRESS_HOST_IP=192.168.1.10",
 		"-e", "INGRESS_INSTANCE=e2e-missing",
 		"-e", "INGRESS_RESYNC_INTERVAL=1s",
-		"-e", "CADDY_ADMIN=127.0.0.1:2020",
+		"-e", "CADDY_ADMIN=127.0.0.1:2019",
 		image)
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -150,7 +150,7 @@ func TestEndToEndWithUnresolvableRemoteSocket(t *testing.T) {
 	// Caddy starts cleanly, populates ingress networks from the reachable local
 	// host, and builds a reverse proxy upstream for the local container.
 	waitFor(t, "caddy config with local upstream", 30*time.Second, func() bool {
-		resp, err := http.Get("http://127.0.0.1:2020/config/")
+		resp, err := http.Get("http://127.0.0.1:2019/config/")
 		if err != nil {
 			return false
 		}
