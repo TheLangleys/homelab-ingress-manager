@@ -40,8 +40,12 @@ type DockerHost struct {
 	// Name identifies the host in logs, typically its socket URL.
 	Name string
 	// IP is the LAN address of the host, used as the port forward target.
-	IP  string
-	API DockerAPI
+	IP string
+	// ResolveIP resolves the host's IPv4 target address during each reconcile
+	// pass. When set, it takes precedence over IP so remote hostnames resolve
+	// lazily and follow address changes without blocking startup.
+	ResolveIP func(ctx context.Context) (string, error)
+	API       DockerAPI
 }
 
 // Gateway is the subset of the OPNsense client the reconciler needs.
@@ -92,6 +96,10 @@ type Reconciler struct {
 	// OPNsense held at the start of the first pass whose changes it has not
 	// loaded.
 	active *dnsNames
+	// hostMu guards hostDown so each host logs once when it becomes unreachable
+	// and once when it recovers.
+	hostMu   sync.Mutex
+	hostDown map[string]bool
 }
 
 // New creates a Reconciler.
@@ -112,7 +120,7 @@ func New(cfg Config, gw Gateway, hosts []DockerHost, log *zap.Logger) *Reconcile
 	if cfg.Instance != "" {
 		tag = "[homelab-ingress-manager:" + cfg.Instance + "]"
 	}
-	return &Reconciler{cfg: cfg, gw: gw, hosts: hosts, log: log, tag: tag}
+	return &Reconciler{cfg: cfg, gw: gw, hosts: hosts, log: log, tag: tag, hostDown: map[string]bool{}}
 }
 
 // Tag returns the description prefix marking records owned by this instance.
@@ -136,16 +144,60 @@ type runningContainer struct {
 	hostIP string
 }
 
+type hostUnreachableError struct {
+	err error
+}
+
+func (e *hostUnreachableError) Error() string { return e.err.Error() }
+func (e *hostUnreachableError) Unwrap() error { return e.err }
+
+func (r *Reconciler) markHostDown(name string, err error) {
+	r.hostMu.Lock()
+	alreadyDown := r.hostDown[name]
+	r.hostDown[name] = true
+	r.hostMu.Unlock()
+	if !alreadyDown {
+		r.log.Warn("docker host unreachable; skipping reconcile until it recovers",
+			zap.String("host", name), zap.Error(err))
+	}
+}
+
+func (r *Reconciler) markHostUp(name string) {
+	r.hostMu.Lock()
+	wasDown := r.hostDown[name]
+	delete(r.hostDown, name)
+	r.hostMu.Unlock()
+	if wasDown {
+		r.log.Info("docker host recovered", zap.String("host", name))
+	}
+}
+
 // listContainers returns all running containers on all hosts. It fails if any
-// host cannot be listed, so a temporarily unreachable host never causes its
-// records to be deleted.
+// host cannot be resolved or listed, so a temporarily unreachable host never
+// causes its records to be deleted.
 func (r *Reconciler) listContainers(ctx context.Context) ([]runningContainer, error) {
 	var result []runningContainer
+	var errs []error
 	for _, h := range r.hosts {
+		ip := h.IP
+		if h.ResolveIP != nil {
+			var err error
+			ip, err = h.ResolveIP(ctx)
+			if err != nil {
+				err = fmt.Errorf("resolve host %s: %w", h.Name, err)
+				r.markHostDown(h.Name, err)
+				errs = append(errs, err)
+				continue
+			}
+		}
 		list, err := h.API.ContainerList(ctx, container.ListOptions{})
 		if err != nil {
-			return nil, fmt.Errorf("list containers on %s: %w", h.Name, err)
+			err = fmt.Errorf("list containers on %s: %w", h.Name, err)
+			r.markHostDown(h.Name, err)
+			errs = append(errs, err)
+			continue
 		}
+		r.markHostUp(h.Name)
 		for _, c := range list {
 			name := c.ID
 			if len(name) > 12 {
@@ -154,8 +206,11 @@ func (r *Reconciler) listContainers(ctx context.Context) ([]runningContainer, er
 			if len(c.Names) > 0 {
 				name = strings.TrimPrefix(c.Names[0], "/")
 			}
-			result = append(result, runningContainer{name: name, labels: c.Labels, hostIP: h.IP})
+			result = append(result, runningContainer{name: name, labels: c.Labels, hostIP: ip})
 		}
+	}
+	if len(errs) > 0 {
+		return nil, &hostUnreachableError{err: errors.Join(errs...)}
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].name < result[j].name })
 	return result, nil
@@ -1072,6 +1127,10 @@ func (r *Reconciler) Run(ctx context.Context) {
 
 func (r *Reconciler) reconcileAndLog(ctx context.Context) {
 	if err := r.Reconcile(ctx); err != nil && ctx.Err() == nil {
+		var unreachable *hostUnreachableError
+		if errors.As(err, &unreachable) {
+			return
+		}
 		r.log.Error("reconcile failed", zap.Error(err))
 	}
 }
@@ -1085,6 +1144,7 @@ func (r *Reconciler) watch(ctx context.Context, h DockerHost, poke func()) {
 		filters.Arg("event", string(events.ActionDie)),
 	)}
 	backoff := time.Second
+	down := false
 	for ctx.Err() == nil {
 		msgs, errs := h.API.Events(ctx, opts)
 		healthy := true
@@ -1098,13 +1158,17 @@ func (r *Reconciler) watch(ctx context.Context, h DockerHost, poke func()) {
 					continue
 				}
 				backoff = time.Second
+				down = false
 				poke()
 			case err := <-errs:
 				if ctx.Err() != nil {
 					return
 				}
-				r.log.Warn("docker event stream failed; resubscribing",
-					zap.String("host", h.Name), zap.Duration("backoff", backoff), zap.Error(err))
+				if !down {
+					r.log.Warn("docker event stream failed; resubscribing",
+						zap.String("host", h.Name), zap.Duration("backoff", backoff), zap.Error(err))
+					down = true
+				}
 				healthy = false
 			}
 		}

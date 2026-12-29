@@ -14,6 +14,8 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/boblangley/homelab-ingress-manager/internal/opnsense"
 	"github.com/boblangley/homelab-ingress-manager/internal/opnsense/opnsensetest"
@@ -1443,5 +1445,118 @@ func TestPlanWildcardsLetsKeptNestedZoneProtectItsTop(t *testing.T) {
 	dropped := planWildcards(zap.NewNop(), desired, dnsFacts{unmanagedRecords: map[string]bool{"x.ws.home.arpa TXT": true}})
 	if len(desired) != 2 || len(dropped) != 0 {
 		t.Errorf("kept %v, dropped %v; want both wildcards kept", sortedKeys(desired), sortedKeys(dropped))
+	}
+}
+
+func TestResolveIPFailureSkipsReconcileAndLogsTransitions(t *testing.T) {
+	srv := opnsensetest.New(t)
+	gw := opnsense.New(opnsense.Config{URL: srv.URL, APIKey: opnsensetest.APIKey, APISecret: opnsensetest.APISecret})
+	local, remote := newFakeDocker(), newFakeDocker()
+
+	var (
+		mu         sync.Mutex
+		resolvedIP = "192.168.1.20"
+		resolveErr error
+	)
+	resolve := func(context.Context) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return resolvedIP, resolveErr
+	}
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	r := New(Config{DNSTarget: "192.168.1.10"}, gw, []DockerHost{
+		{Name: "local", IP: "192.168.1.10", API: local},
+		{Name: "tcp://socket-proxy-rp4:2375", ResolveIP: resolve, API: remote},
+	}, zap.New(core))
+	e := &env{srv: srv, local: local, remote: remote, r: r}
+
+	e.local.set(ctr("web", map[string]string{"caddy": "web.home.arpa"}))
+	e.remote.set(ctr("nas", map[string]string{
+		"caddy":                          "nas.home.arpa",
+		"gateway.portforward.0.protocol": "tcp",
+		"gateway.portforward.0.src_port": "2222",
+		"gateway.portforward.0.dst_port": "22",
+	}))
+	e.reconcile(t)
+	equal(t, e.fqdns(), []string{"nas.home.arpa=192.168.1.10", "web.home.arpa=192.168.1.10"})
+	equal(t, e.forwards(), []string{"tcp:2222->192.168.1.20:22"})
+
+	// Remote host stops resolving: reconcile fails closed and logs once across repeated passes.
+	mu.Lock()
+	resolveErr = errors.New("lookup socket-proxy-rp4: no such host")
+	mu.Unlock()
+	e.local.set()
+	r.reconcileAndLog(context.Background())
+	r.reconcileAndLog(context.Background())
+
+	equal(t, e.fqdns(), []string{"nas.home.arpa=192.168.1.10", "web.home.arpa=192.168.1.10"})
+	equal(t, e.forwards(), []string{"tcp:2222->192.168.1.20:22"})
+	if got := logs.FilterMessage("docker host unreachable; skipping reconcile until it recovers").Len(); got != 1 {
+		t.Fatalf("unreachable warning count = %d, want 1", got)
+	}
+	if got := logs.FilterMessage("reconcile failed").Len(); got != 0 {
+		t.Fatalf("unexpected generic reconcile failed logs: %d", got)
+	}
+
+	// Remote host recovers with a new IP: recovery logs once and NAT target updates.
+	mu.Lock()
+	resolveErr = nil
+	resolvedIP = "192.168.1.25"
+	mu.Unlock()
+	e.local.set(ctr("web", map[string]string{"caddy": "web.home.arpa"}))
+	r.reconcileAndLog(context.Background())
+	r.reconcileAndLog(context.Background())
+
+	equal(t, e.forwards(), []string{"tcp:2222->192.168.1.25:22"})
+	if got := logs.FilterMessage("docker host recovered").Len(); got != 1 {
+		t.Fatalf("recovery info count = %d, want 1", got)
+	}
+}
+
+func TestMultipleUnreachableHostsTrackedIndependently(t *testing.T) {
+	srv := opnsensetest.New(t)
+	gw := opnsense.New(opnsense.Config{URL: srv.URL, APIKey: opnsensetest.APIKey, APISecret: opnsensetest.APISecret})
+	a, b := newFakeDocker(), newFakeDocker()
+	a.listErr = errors.New("host a down")
+	b.listErr = errors.New("host b down")
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	r := New(Config{DNSTarget: "192.168.1.10"}, gw, []DockerHost{
+		{Name: "tcp://socket-proxy-a:2375", IP: "192.168.1.20", API: a},
+		{Name: "tcp://socket-proxy-b:2375", IP: "192.168.1.21", API: b},
+	}, zap.New(core))
+
+	err := r.Reconcile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "socket-proxy-a") || !strings.Contains(err.Error(), "socket-proxy-b") {
+		t.Fatalf("expected error naming both hosts, got %v", err)
+	}
+	if got := logs.FilterMessage("docker host unreachable; skipping reconcile until it recovers").Len(); got != 2 {
+		t.Fatalf("unreachable warning count = %d, want 2", got)
+	}
+
+	// Host A recovers while Host B is still down: A logs recovery, pass still fails closed.
+	a.listErr = nil
+	a.set(ctr("app", map[string]string{"caddy": "app.home.arpa"}))
+	if err := r.Reconcile(context.Background()); err == nil {
+		t.Fatal("expected error while host b is still down")
+	}
+	if got := logs.FilterMessage("docker host recovered").Len(); got != 1 {
+		t.Fatalf("recovery info count = %d, want 1", got)
+	}
+	if len(srv.HostOverrides()) != 0 {
+		t.Fatalf("expected no OPNsense writes while host b is down, got %v", srv.HostOverrides())
+	}
+
+	// Host B recovers: reconcile succeeds.
+	b.listErr = nil
+	if err := r.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile after both recovered: %v", err)
+	}
+	if got := logs.FilterMessage("docker host recovered").Len(); got != 2 {
+		t.Fatalf("recovery info count = %d, want 2", got)
+	}
+	if len(srv.HostOverrides()) != 1 {
+		t.Fatalf("expected 1 override after recovery, got %d", len(srv.HostOverrides()))
 	}
 }
