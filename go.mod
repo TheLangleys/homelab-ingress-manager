@@ -10,7 +10,7 @@ require (
 	github.com/joho/godotenv v1.5.1
 	github.com/lucaslorentz/caddy-docker-proxy/v2 v2.13.1
 	github.com/mholt/caddy-l4 v0.1.3
-	github.com/moby/moby/api v1.55.0
+	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.5.0
 	go.uber.org/zap v1.28.0
 )
